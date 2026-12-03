@@ -6,6 +6,10 @@
 
 **A feature-packed, lightweight custom Minecraft launcher for Windows and Linux, with built-in server hosting, multi-loader management, offline support, and real-time FPS optimization.**
 
+
+https://github.com/user-attachments/assets/032fd974-536e-4fd7-9a63-1668e00965c2
+
+
 <br>
 
 [![Spark Launcher](https://img.shields.io/badge/⚡%20Spark%20Launcher-Website-22c55e?style=for-the-badge&logo=googlechrome&logoColor=white)](https://857seif.github.io/Spark-Launcher/)
