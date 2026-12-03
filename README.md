@@ -4,12 +4,13 @@
 
 ![Spark Launcher Banner](https://img.shields.io/badge/⚡%20SPARK%20LAUNCHER-The%20Future%20of%20Minecraft%20Launchers-orange?style=for-the-badge&logo=minecraft&logoColor=white)
 
-**A feature-packed, lightweight custom Minecraft launcher with built-in server hosting, multi-loader management, offline support, and real-time FPS optimization.**
+**A feature-packed, lightweight custom Minecraft launcher for Windows and Linux, with built-in server hosting, multi-loader management, offline support, and real-time FPS optimization.**
 
 <br>
 
 [![Spark Launcher](https://img.shields.io/badge/⚡%20Spark%20Launcher-Website-22c55e?style=for-the-badge&logo=googlechrome&logoColor=white)](https://857seif.github.io/Spark-Launcher/)
-[![Download](https://img.shields.io/badge/Download-Windows-3b82f6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/857seif/Spark-Launcher/releases/download/release/SparkLauncher.exe)
+[![Download Windows](https://img.shields.io/badge/Download-Windows-3b82f6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/857seif/Spark-Launcher/releases/download/v2.0/SparkLauncher.windows.exe)
+[![Download Linux](https://img.shields.io/badge/Download-Linux-f59e0b?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/857seif/Spark-Launcher/releases/download/v2.0/SparkLauncher-linux.zip)
 [![GitHub](https://img.shields.io/badge/Source%20Code-GitHub-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/857seif/Spark-Launcher)
 
 </div>
@@ -116,6 +117,7 @@
 ### 💾 Ultra-Lightweight
 * **RAM Footprint:** Only **50-60 MB** — lighter than a browser tab.
 * **Dead Machine Compatible:** Runs smoothly on old, low-spec, or "dead" hardware that struggles with other launchers.
+* **Windows and Linux:** The same launcher ships for both. Download the build for your system, no extra setup.
 
 ### 🛠️ Developer Friendly
 * **Easy to Extend:** Clean, modular codebase designed for customization and community contributions.
@@ -180,8 +182,8 @@
   <tbody>
     <tr>
       <td>OS</td>
-      <td>Windows 7+</td>
-      <td>Windows 10+</td>
+      <td>Windows 7+ · Linux x86_64</td>
+      <td>Windows 10+ · Ubuntu 22.04+ / Fedora 38+</td>
     </tr>
     <tr>
       <td>RAM</td>
@@ -190,7 +192,7 @@
     </tr>
     <tr>
       <td>Storage</td>
-      <td>100 MB (launcher only)</td>
+      <td>400 MB (launcher only)</td>
       <td>1 GB+ (with instances)</td>
     </tr>
     <tr>
@@ -202,6 +204,17 @@
 </table>
 
 > 💡 **Spark Launcher is designed to breathe life back into old machines.**
+
+> 🐧 **On Linux**, the launcher ships as a single executable. If your distro is missing the Qt runtime libraries, install them once:
+>
+> ```bash
+> sudo apt install libgl1 libxkbcommon0 libegl1 libdbus-1-3 libfontconfig1
+> ```
+>
+> ```bash
+> chmod +x SparkLauncher
+> ./SparkLauncher
+> ```
 
 ---
 
