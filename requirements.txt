@@ -1,5 +1,5 @@
+PySide6
 minecraft_launcher_lib>=8.0
-ttkbootstrap
 requests
 psutil
-Pillow
+keyring
