@@ -1,4305 +1,7134 @@
-from tkinter import Canvas, PhotoImage, Button, Entry, filedialog, StringVar, DoubleVar
-import tkinter as tk
-from tkinter import ttk
-from tkinter.messagebox import showerror, showinfo, askquestion
-import os
-import shutil
-import subprocess
-import minecraft_launcher_lib
-from minecraft_launcher_lib import command, exceptions, install, mod_loader, quilt, utils
-from minecraft_launcher_lib.forge import install_forge_version, run_forge_installer, supports_automatic_install
-from minecraft_launcher_lib.fabric import install_fabric, get_stable_minecraft_versions, get_latest_loader_version
-import uuid
-import platform
-import json
-import re
-import queue
-import socket
-import time
+import importlib.abc
+import importlib.util
 import sys
-from threading import Thread
-import requests
-import psutil
-from tkinter import simpledialog
-import ssl
-from requests.adapters import HTTPAdapter
-try:
-    from urllib3.util.retry import Retry
-except Exception:
-    Retry = None
 
-class _TLSAdapter(HTTPAdapter):
-    def __init__(self, ssl_ctx=None, **kw):
-        self._ssl_ctx = ssl_ctx
-        super().__init__(**kw)
-
-    def init_poolmanager(self, *args, **kwargs):
-        if self._ssl_ctx is not None:
-            kwargs["ssl_context"] = self._ssl_ctx
-        return super().init_poolmanager(*args, **kwargs)
-
-def _build_session():
-                                                                                    
-    s = requests.Session()
-    ctx = ssl.create_default_context()
-    try:
-        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-    except Exception:
-        pass
-    try:
-        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-    except Exception:
-        pass
-    try:
-        ctx.options |= ssl.OP_LEGACY_SERVER_CONNECT
-    except Exception:
-        pass
-    kw = {}
-    if Retry is not None:
-        kw["max_retries"] = Retry(
-            total=4, connect=4, read=2, backoff_factor=1.5,
-            status_forcelist=(429, 500, 502, 503, 504),
-            allowed_methods=None
-        )
-    adapter = _TLSAdapter(ssl_ctx=ctx, **kw)
-    s.mount("https://", adapter)
-    s.mount("http://", HTTPAdapter())
-    return s
-
-SESSION = _build_session()
-
-                                                                    
-try:
-    import minecraft_launcher_lib._helper as _mll_helper
-    _mll_helper.requests = SESSION
-except Exception:
-    pass
-
-                                                                                   
-def _patch_installer_errors():
-    try:
-        import types
-        import importlib
-        orig_run = subprocess.run
-
-        def run(cmd, **kw):
-            try:
-                return orig_run(cmd, **kw)
-            except subprocess.CalledProcessError as e:
-                parts = []
-                for stream in (e.stdout, e.stderr):
-                    if stream:
-                        parts.append(stream.decode(errors="replace") if isinstance(stream, bytes) else str(stream))
-                tail = "\n".join(parts).strip()[-700:]
-                raise Exception(f"Installer exited with code {e.returncode}. Output:\n{tail or '(no output)'}") from None
-
-        shim = types.SimpleNamespace(run=run, STARTUPINFO=getattr(subprocess, "STARTUPINFO", None))
-        for name in ("_neoforge", "_quilt", "_forge"):
-            try:
-                mod = importlib.import_module(f"minecraft_launcher_lib.mod_loader.{name}")
-                mod.subprocess = shim
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-_patch_installer_errors()
-
-                                                                            
-                                                                                 
-def _patch_lib_downloads():
-    try:
-        import importlib
-        import shutil as _shutil
-        import lzma as _lzma
-        import minecraft_launcher_lib._helper as _h
-        import minecraft_launcher_lib.exceptions as _mlex
-
-        def download_file(url, path, callback={}, sha1=None, lzma_compressed=False,
-                          session=None, minecraft_directory=None, overwrite=False):
-            if minecraft_directory is not None:
-                _h.check_path_inside_minecraft_directory(minecraft_directory, path)
-            if os.path.isfile(path) and not overwrite:
-                if sha1 is None:
-                    return False
-                if _h.get_sha1_hash(path) == sha1:
-                    return False
-            try:
-                os.makedirs(os.path.dirname(path))
-            except Exception:
-                pass
-            callback.get("setStatus", _h.empty)("Download " + os.path.basename(path))
-
-            sess = session if session is not None else SESSION
-            part_path = path + ".spark-part"
-            max_attempts = 8
-            last_err = None
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    headers = {"user-agent": _h.get_user_agent()}
-                    mode = "wb"
-                    if attempt > 1 and os.path.isfile(part_path) and not lzma_compressed:
-                        headers["Range"] = f"bytes={os.path.getsize(part_path)}-"
-                        mode = "ab"
-                    with sess.get(url, stream=True, headers=headers, timeout=(15, 45)) as r:
-                        if r.status_code == 416:
-                            try:
-                                os.remove(part_path)
-                            except Exception:
-                                pass
-                            last_err = Exception("range not satisfiable, restarting")
-                            continue
-                        r.raise_for_status()
-                        if attempt > 1 and r.status_code != 206 and mode == "ab":
-                            mode = "wb"                                        
-                        with open(part_path, mode) as f:
-                            if lzma_compressed:
-                                f.write(_lzma.decompress(r.content))
-                            else:
-                                r.raw.decode_content = True
-                                _shutil.copyfileobj(r.raw, f)
-                    if sha1 is not None:
-                        checksum = _h.get_sha1_hash(part_path)
-                        if checksum != sha1:
-                            try:
-                                os.remove(part_path)
-                            except Exception:
-                                pass
-                            last_err = _mlex.InvalidChecksum(url, path, sha1, checksum)
-                            continue
-                    _shutil.move(part_path, path)
-                    return True
-                except _mlex.InvalidChecksum:
-                    raise
-                except Exception as e:
-                    last_err = e
-                    time.sleep(min(2 * attempt, 8))
-            if isinstance(last_err, _mlex.InvalidChecksum):
-                raise last_err
-            raise last_err if last_err else Exception(f"Download failed: {url}")
-
-        _h.download_file = download_file
-        for mod_name in ("install", "forge", "fabric", "quilt", "runtime", "mrpack",
-                         "mod_loader._neoforge", "mod_loader._quilt",
-                         "mod_loader._forge", "mod_loader._fabric"):
-            try:
-                mod = importlib.import_module(f"minecraft_launcher_lib.{mod_name}")
-                if hasattr(mod, "download_file"):
-                    mod.download_file = download_file
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-_patch_lib_downloads()
-
-try:
-    from ttkbootstrap import Style
-    HAS_BOOTSTRAP = True
-except Exception:
-    HAS_BOOTSTRAP = False
-
-if HAS_BOOTSTRAP:
-    style = Style(theme="darkly")
-else:
-    style = None
-
-def get_size(bytes, suffix="B"):
-    factor = 1024
-    for unit in ["", "K", "M", "G", "T", "P"]:
-        if bytes < factor:
-            return f"{bytes:.2f}{unit}{suffix}"
-        bytes /= factor
-
-svmem = psutil.virtual_memory()
-TOTAL_RAM_MB = max(512, int(svmem.total / (1024 * 1024)))
-LOW_END = TOTAL_RAM_MB <= 4096 or (os.cpu_count() or 1) <= 2
-currn_dir = os.getcwd()
-mc_dir = os.path.join(currn_dir, ".minecraft")
-
-default_ram = 1024 if LOW_END else min(2048, TOTAL_RAM_MB)
-
-default_settings = {
-    "accessToken": None,
-    "clientToken": None,
-    "User-info": [{"username": None, "AUTH_TYPE": None, "UUID": None}],
-    "PC-info": [{"OS": platform.platform(), "Total-Ram": f"{get_size(svmem.total)}"}],
-    "Minecraft-home": mc_dir,
-    "Fps-Boost": False,
-    "Light-Mode": True if LOW_END else False,
-    "setting-info": [{"fps_boost_selected": False, "allocated_ram_selected": default_ram}],
-    "allocated_ram": default_ram,
-    "jvm-args": None,
-    "executablePath": "java",
-    "last_game_type": "Vanilla",
-    "last_version": None
+MODULES = {
+    'spark_launcher': (True, "\n".join([
+        '__version__ = "2.3.2"',
+        'APP_NAME = "Spark Launcher"',
+    ])),
+    'spark_launcher.core': (True, "\n".join([
+    ])),
+    'spark_launcher.core.accounts': (False, "\n".join([
+        'import hashlib',
+        'import os',
+        'import time',
+        'import uuid',
+        'from dataclasses import asdict, dataclass',
+        'from typing import Callable, List, Optional',
+        '',
+        'import minecraft_launcher_lib as mll',
+        'import requests',
+        '',
+        'from spark_launcher.core import net as http, paths, secrets',
+        'from spark_launcher.core.errors import AuthError, AuthNotConfigured, NetworkError',
+        'from spark_launcher.core.jsonio import read_json, write_json',
+        'from spark_launcher.core.logs import get',
+        '',
+        'log = get("accounts")',
+        'TENANT = "consumers"',
+        'DEVICE_URL = f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/devicecode"',
+        'TOKEN_URL = f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token"',
+        'SCOPE = "XboxLive.signin offline_access"',
+        '',
+        '',
+        '@dataclass',
+        'class Account:',
+        '    id: str',
+        '    name: str',
+        '    kind: str',
+        '',
+        '    @property',
+        '    def secret_key(self) -> str:',
+        '        return f"ms-refresh-{self.id}"',
+        '',
+        '',
+        '@dataclass',
+        'class Session:',
+        '    username: str',
+        '    uuid: str',
+        '    token: str',
+        '    kind: str',
+        '',
+        '',
+        'def _file():',
+        '    return paths.data_dir() / "accounts.json"',
+        '',
+        '',
+        'def load_all() -> List[Account]:',
+        '    raw = read_json(_file(), [])',
+        '    result = []',
+        '    if not isinstance(raw, list):',
+        '        return result',
+        '    for item in raw:',
+        '        if isinstance(item, dict) and {"id", "name", "kind"} <= set(item):',
+        '            result.append(Account(str(item["id"]), str(item["name"]), str(item["kind"])))',
+        '    return result',
+        '',
+        '',
+        'def _save(accounts: List[Account]) -> None:',
+        '    write_json(_file(), [asdict(a) for a in accounts])',
+        '',
+        '',
+        'def get(account_id: str) -> Optional[Account]:',
+        '    for account in load_all():',
+        '        if account.id == account_id:',
+        '            return account',
+        '    return None',
+        '',
+        '',
+        'def remove(account_id: str) -> None:',
+        '    accounts = load_all()',
+        '    for account in accounts:',
+        '        if account.id == account_id:',
+        '            secrets.delete(account.secret_key)',
+        '    _save([a for a in accounts if a.id != account_id])',
+        '',
+        '',
+        'def offline_uuid(name: str) -> str:',
+        '    digest = bytearray(hashlib.md5(("OfflinePlayer:" + name).encode("utf-8")).digest())',
+        '    digest[6] = (digest[6] & 0x0F) | 0x30',
+        '    digest[8] = (digest[8] & 0x3F) | 0x80',
+        '    return str(uuid.UUID(bytes=bytes(digest)))',
+        '',
+        '',
+        'def valid_name(name: str) -> bool:',
+        '    return 3 <= len(name) <= 16 and all(c.isalnum() or c == "_" for c in name) and name.isascii()',
+        '',
+        '',
+        'def add_local(name: str) -> Account:',
+        '    name = name.strip()',
+        '    if not valid_name(name):',
+        '        raise AuthError("Use 3 to 16 letters, numbers or underscores")',
+        '    accounts = load_all()',
+        '    account = Account(id=offline_uuid(name), name=name, kind="local")',
+        '    if not accounts:',
+        '        paths.adopt_default(account.id)',
+        '    accounts = [a for a in accounts if a.id != account.id] + [account]',
+        '    _save(accounts)',
+        '    return account',
+        '',
+        '',
+        'def client_id(configured: str = "") -> str:',
+        '    value = configured.strip() or os.environ.get("SPARK_LAUNCHER_MS_CLIENT_ID", "").strip()',
+        '    if not value:',
+        '        raise AuthNotConfigured("Microsoft sign-in needs an Azure application client ID. Add it in Settings.")',
+        '    return value',
+        '',
+        '',
+        '@dataclass',
+        'class DeviceCode:',
+        '    user_code: str',
+        '    verification_uri: str',
+        '    device_code: str',
+        '    interval: int',
+        '    expires_at: float',
+        '',
+        '',
+        'def begin_device_login(configured_client_id: str = "") -> DeviceCode:',
+        '    cid = client_id(configured_client_id)',
+        '    try:',
+        '        response = http.session().post(DEVICE_URL, data={"client_id": cid, "scope": SCOPE}, timeout=20)',
+        '        data = response.json()',
+        '    except (requests.RequestException, ValueError) as exc:',
+        '        raise NetworkError("Could not reach Microsoft sign-in") from exc',
+        '    if response.status_code != 200 or "device_code" not in data:',
+        '        raise AuthError(data.get("error_description", "Microsoft sign-in could not start"))',
+        '    return DeviceCode(',
+        '        user_code=data["user_code"],',
+        '        verification_uri=data.get("verification_uri", "https://microsoft.com/link"),',
+        '        device_code=data["device_code"],',
+        '        interval=int(data.get("interval", 5)),',
+        '        expires_at=time.time() + int(data.get("expires_in", 900)),',
+        '    )',
+        '',
+        '',
+        'def finish_device_login(code: DeviceCode, configured_client_id: str = "",',
+        '                        cancelled: Optional[Callable[[], bool]] = None) -> Account:',
+        '    cid = client_id(configured_client_id)',
+        '    interval = max(code.interval, 2)',
+        '    while time.time() < code.expires_at:',
+        '        if cancelled and cancelled():',
+        '            raise AuthError("Sign-in cancelled")',
+        '        time.sleep(interval)',
+        '        try:',
+        '            response = http.session().post(',
+        '                TOKEN_URL,',
+        '                data={',
+        '                    "client_id": cid,',
+        '                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",',
+        '                    "device_code": code.device_code,',
+        '                },',
+        '                timeout=20,',
+        '            )',
+        '            data = response.json()',
+        '        except (requests.RequestException, ValueError) as exc:',
+        '            raise NetworkError("Could not reach Microsoft sign-in") from exc',
+        '        error = data.get("error")',
+        '        if error == "authorization_pending":',
+        '            continue',
+        '        if error == "slow_down":',
+        '            interval += 5',
+        '            continue',
+        '        if error:',
+        '            raise AuthError(data.get("error_description", error))',
+        '        return _complete(data["access_token"], data.get("refresh_token", ""))',
+        '    raise AuthError("The sign-in code expired")',
+        '',
+        '',
+        'def _complete(ms_access_token: str, refresh_token: str) -> Account:',
+        '    try:',
+        '        xbl = mll.microsoft_account.authenticate_with_xbl(ms_access_token)',
+        '        xsts = mll.microsoft_account.authenticate_with_xsts(xbl["Token"])',
+        '        userhash = xsts["DisplayClaims"]["xui"][0]["uhs"]',
+        '        mc = mll.microsoft_account.authenticate_with_minecraft(userhash, xsts["Token"])',
+        '        token = mc["access_token"]',
+        '        store = mll.microsoft_account.get_store_information(token)',
+        '        owns = any(item.get("name") in ("game_minecraft", "product_minecraft") for item in store.get("items", []))',
+        '        if not owns:',
+        '            raise AuthError("This Microsoft account does not own Minecraft: Java Edition")',
+        '        profile = mll.microsoft_account.get_profile(token)',
+        '    except AuthError:',
+        '        raise',
+        '    except mll.exceptions.AzureAppNotPermitted as exc:',
+        '        raise AuthError("Mojang has not approved this Azure app for the Minecraft API yet. See the README section on Microsoft sign-in.") from exc',
+        '    except mll.exceptions.AccountNotOwnMinecraft as exc:',
+        '        raise AuthError("This Microsoft account does not own Minecraft: Java Edition") from exc',
+        '    except requests.RequestException as exc:',
+        '        raise NetworkError("Could not reach Xbox or Minecraft services") from exc',
+        '    except Exception as exc:',
+        '        log.exception("microsoft login chain failed")',
+        '        raise AuthError("Microsoft sign-in did not complete. Check that the account owns Minecraft and the app is approved.") from exc',
+        '    account = Account(id=profile["id"], name=profile["name"], kind="microsoft")',
+        '    if refresh_token:',
+        '        secrets.store(account.secret_key, refresh_token)',
+        '    existing = load_all()',
+        '    if not existing:',
+        '        paths.adopt_default(account.id)',
+        '    accounts = [a for a in existing if a.id != account.id] + [account]',
+        '    _save(accounts)',
+        '    return account',
+        '',
+        '',
+        'def session_for(account: Account, configured_client_id: str = "") -> Session:',
+        '    if account.kind == "local":',
+        '        return Session(account.name, offline_uuid(account.name), "0", "local")',
+        '    cid = client_id(configured_client_id)',
+        '    refresh = secrets.load(account.secret_key)',
+        '    if not refresh:',
+        '        raise AuthError("Sign in again to use this account")',
+        '    try:',
+        '        data = mll.microsoft_account.refresh_authorization_token(cid, None, None, refresh)',
+        '    except mll.exceptions.InvalidRefreshToken as exc:',
+        '        raise AuthError("Sign in again to use this account") from exc',
+        '    except requests.RequestException as exc:',
+        '        raise NetworkError("Could not reach Microsoft sign-in") from exc',
+        '    if "access_token" not in data:',
+        '        raise AuthError("Sign in again to use this account")',
+        '    if data.get("refresh_token"):',
+        '        secrets.store(account.secret_key, data["refresh_token"])',
+        '    xbl = mll.microsoft_account.authenticate_with_xbl(data["access_token"])',
+        '    xsts = mll.microsoft_account.authenticate_with_xsts(xbl["Token"])',
+        '    userhash = xsts["DisplayClaims"]["xui"][0]["uhs"]',
+        '    mc = mll.microsoft_account.authenticate_with_minecraft(userhash, xsts["Token"])',
+        '    profile = mll.microsoft_account.get_profile(mc["access_token"])',
+        '    return Session(profile["name"], profile["id"], mc["access_token"], "microsoft")',
+    ])),
+    'spark_launcher.core.errors': (False, "\n".join([
+        'class SparkError(Exception):',
+        '    pass',
+        '',
+        '',
+        'class NetworkError(SparkError):',
+        '    pass',
+        '',
+        '',
+        'class InstallError(SparkError):',
+        '    pass',
+        '',
+        '',
+        'class LaunchError(SparkError):',
+        '    pass',
+        '',
+        '',
+        'class AuthError(SparkError):',
+        '    pass',
+        '',
+        '',
+        'class AuthNotConfigured(AuthError):',
+        '    pass',
+    ])),
+    'spark_launcher.core.i18n': (False, "\n".join([
+        'LANGUAGES = {"en": "English", "ar": "العربية"}',
+        '',
+        'AR = {',
+        '    "Sign in": "تسجيل الدخول",',
+        '    "Manage accounts": "إدارة الحسابات",',
+        '    "Home": "الرئيسية",',
+        '    "Library": "المكتبة",',
+        '    "Discover": "اكتشف",',
+        '    "Servers": "السيرفرات",',
+        '    "Settings": "الإعدادات",',
+        '    "Ready": "جاهز",',
+        '    "The game closed unexpectedly. Open the instance and view the log.": "اللعبة اتقفلت فجأة. افتح النسخة وشوف السجل.",',
+        '    "Cancel": "إلغاء",',
+        '    "Include snapshots": "إظهار النسخ التجريبية",',
+        '    "Name": "الاسم",',
+        '    "Game type": "نوع اللعبة",',
+        '    "Minecraft version": "إصدار ماين كرافت",',
+        '    "Loader build": "إصدار اللودر",',
+        '    "Memory": "الذاكرة",',
+        '    "Create and install": "إنشاء وتثبيت",',
+        '    "Not needed": "مش مطلوب",',
+        '    "Latest stable": "أحدث نسخة مستقرة",',
+        '    "Vanilla": "فانيلا",',
+        '    "I accept the Minecraft EULA (aka.ms/MinecraftEULA)": "أوافق على اتفاقية ماين كرافت (aka.ms/MinecraftEULA)",',
+        '    "Create": "إنشاء",',
+        '    "Requesting a sign-in code": "جاري طلب كود تسجيل الدخول",',
+        '    "Open Microsoft sign-in": "افتح تسجيل دخول مايكروسوفت",',
+        '    "Copy code": "نسخ الكود",',
+        '    "A local profile plays without signing in. It cannot join servers that verify accounts.": "الملف المحلي بيلعب من غير تسجيل دخول، ومش هيدخل سيرفرات بتتحقق من الحسابات.",',
+        '    "Player name": "اسم اللاعب",',
+        '    "Add profile": "إضافة ملف",',
+        '    "Close": "إغلاق",',
+        '    "Play": "العب",',
+        '    "Appearance": "المظهر",',
+        '    "Use theme accent": "استخدم لون الثيم",',
+        '    "Accent colour": "لون التمييز",',
+        '    "My own image": "صورتي الخاصة",',
+        '    "No background": "بدون خلفية",',
+        '    "Choose image": "اختر صورة",',
+        '    "Generated landscape art on instance cards": "رسومات مناظر طبيعية على كروت النسخ",',
+        '    "Theme": "الثيم",',
+        '    "Background": "الخلفية",',
+        '    "Performance": "الأداء",',
+        '    "Java": "جافا",',
+        '    "Automatic": "تلقائي",',
+        '    "Browse": "استعراض",',
+        '    "Test": "اختبار",',
+        '    "Launcher": "اللانشر",',
+        '    "Hide the launcher while the game is running": "إخفاء اللانشر أثناء تشغيل اللعبة",',
+        '    "Open data folder": "فتح مجلد البيانات",',
+        '    "Microsoft sign-in": "تسجيل دخول مايكروسوفت",',
+        '    "Save changes": "حفظ التغييرات",',
+        '    "Install": "تثبيت",',
+        '    "Mods, modpacks, resource packs and shaders from Modrinth.": "مودات وحزم مودات وحزم موارد وشيدرز من Modrinth.",',
+        '    "Search": "بحث",',
+        '    "Relevance": "الأنسب",',
+        '    "Downloads": "التحميلات",',
+        '    "Follows": "المتابعات",',
+        '    "Updated": "المحدّث",',
+        '    "Mods": "المودات",',
+        '    "Modpacks": "حزم المودات",',
+        '    "Resource packs": "حزم الموارد",',
+        '    "Shaders": "الشيدرز",',
+        '    "Install to": "التثبيت في",',
+        '    "Load more": "عرض المزيد",',
+        '    "Searching": "جاري البحث",',
+        '    "No results": "مفيش نتائج",',
+        '    "Could not reach Modrinth. Check your connection.": "مقدرتش أوصل لـ Modrinth. اتأكد من الإنترنت.",',
+        '    "Folder": "المجلد",',
+        '    "Content": "المحتوى",',
+        '    "Packs": "الحزم",',
+        '    "Remove selected": "حذف المحدد",',
+        '    "Find more": "دوّر على المزيد",',
+        '    "Memory (0 = launcher default)": "الذاكرة (0 = الافتراضي)",',
+        '    "Extra Java flags": "إعدادات جافا إضافية",',
+        '    "Save": "حفظ",',
+        '    "Duplicate": "نسخ",',
+        '    "Log": "السجل",',
+        '    "Delete": "حذف",',
+        '    "Update": "تحديث",',
+        '    "Updating": "جاري التحديث",',
+        '    "Update instance": "تحديث النسخة",',
+        '    "Delete instance": "حذف النسخة",',
+        '    "Instance deleted": "النسخة اتحذفت",',
+        '    "Download Minecraft {version} and rebuild {name} in place? Mods and worlds stay.": "تنزيل ماين كرافت {version} وإعادة بناء {name} في نفس المكان؟ المودات والعوالم هتفضل.",',
+        '    "Updated to {version}": "اتحدثت لـ {version}",',
+        '    "Delete {name} from the launcher?": "تحذف {name} من اللانشر؟",',
+        '    "Its game folder is deleted too: {path}": "فولدر اللعبة هيتحذف كمان: {path}",',
+        '    "This instance already uses that version": "النسخة دي بالفعل على الإصدار ده",',
+        '    "Stop the game before updating this instance": "اقفل اللعبة الأول قبل تحديث النسخة",',
+        '    "Pick a Minecraft version": "اختار إصدار ماين كرافت",',
+        '    "Search instances": "ابحث في النسخ",',
+        '    "New instance": "نسخة جديدة",',
+        '    "No instances yet. Create one to get started.": "مفيش نسخ لسه. اعمل واحدة عشان تبدأ.",',
+        '    "ACTIVE": "نشط",',
+        '    "Use": "استخدم",',
+        '    "Change skin": "تغيير السكن",',
+        '    "Remove": "إزالة",',
+        '    "Accounts": "الحسابات",',
+        '    "Sign in with Microsoft": "تسجيل الدخول بحساب مايكروسوفت",',
+        '    "Other sign-in options": "خيارات دخول أخرى",',
+        '    "No accounts yet. Sign in with Microsoft to play.": "مفيش حسابات لسه. سجّل بحساب مايكروسوفت عشان تلعب.",',
+        '    "Manage": "إدارة",',
+        '    "Everything you play, in one place.": "كل اللي بتلعبه في مكان واحد.",',
+        '    "Your instances": "نسخك",',
+        '    "View all": "عرض الكل",',
+        '    "Popular on Modrinth": "الأشهر على Modrinth",',
+        '    "Nothing here yet. Your instances will show up here.": "مفيش حاجة هنا لسه. نسخك هتظهر هنا.",',
+        '    "Could not load Modrinth right now.": "مقدرتش أحمّل Modrinth دلوقتي.",',
+        '    "Host a world for friends from this computer.": "شغّل عالم لأصحابك من الجهاز ده.",',
+        '    "New server": "سيرفر جديد",',
+        '    "Select or create a server": "اختر أو أنشئ سيرفر",',
+        '    "Start": "تشغيل",',
+        '    "Force stop": "إيقاف إجباري",',
+        '    "Type a command and press Enter": "اكتب أمر واضغط Enter",',
+        '    "Language": "اللغة",',
+        '    "Import existing game": "استيراد لعبة موجودة",',
+        '    "Import": "استيراد",',
+        '    "Import an existing Minecraft folder": "استيراد فولدر ماين كرافت موجود",',
+        '    "Pick the folder that contains your game (the .minecraft folder or one above it). The version and loader are detected for you.": "اختار الفولدر اللي فيه اللعبة (فولدر .minecraft أو اللي فوقه). الإصدار واللودر بيتحددوا تلقائي.",',
+        '    "Game folder": "فولدر اللعبة",',
+        '    "Detected version": "الإصدار المكتشف",',
+        '    "Instance name": "اسم النسخة",',
+        '    "No Minecraft versions were found in that folder.": "ملقيتش إصدارات ماين كرافت في الفولدر ده.",',
+        '    "Choose a folder to scan.": "اختار فولدر عشان أفحصه.",',
+        '    "Path": "المسار",',
+        '    "Copies": "النسخ",',
+        '    "Stop": "إيقاف",',
+        '    "Working": "جاري العمل",',
+        '    "Never played": "لسه ماتلعبتش",',
+        '    "Profile": "الملف الشخصي",',
+        '    "Your Minecraft profile": "ملفك في ماين كرافت",',
+        '    "Play now": "العب دلوقتي",',
+        '    "Last played": "آخر لعب",',
+        '    "Instances": "النسخ",',
+        '    "Total playtime": "إجمالي وقت اللعب",',
+        '    "Imported": "مستورد",',
+        '    "Created": "منشأ",',
+        '    "Choose": "اختيار",',
+        '    "Use theme": "استخدم الثيم",',
+        '    "Accent": "لون التمييز",',
+        '    "Restart not needed. The language changes immediately.": "مش محتاج إعادة تشغيل. اللغة بتتغير فورًا.",',
+        '    "Running": "شغّال",',
+        '    "Offline account": "حساب أوفلاين",',
+        '    "Just type a name and play. No sign-in needed.": "اكتب اسم والعب. من غير تسجيل دخول.",',
+        '    "Create offline account": "إنشاء حساب أوفلاين",',
+        '    "Microsoft account": "حساب مايكروسوفت",',
+        '    "Sign in with your own Microsoft account to join online servers and use your skin.": "سجّل بحساب مايكروسوفت بتاعك عشان تدخل سيرفرات أونلاين وتستخدم السكن بتاعك.",',
+        '    "Add an account": "إضافة حساب",',
+        '    "Offline account  ·  plays without signing in": "حساب أوفلاين  ·  بيلعب من غير تسجيل دخول",',
+        '    "Use 3 to 16 letters, numbers or underscores": "استخدم من ٣ لـ ١٦ حرف أو رقم أو شرطة سفلية",',
+        '    "Add": "إضافة",',
+        '    "Add game": "إضافة لعبة",',
+        '    "Add a game": "إضافة لعبة",',
+        '    "Download": "تحميل",',
+        '    "Game found": "تم العثور على لعبة",',
+        '    "Choose a folder. If a Minecraft game is inside, you can add it. If not, you can download one into it.": "اختار فولدر. لو فيه لعبة ماين كرافت تقدر تضيفها، ولو مفيش تقدر تحمّل واحدة فيه.",',
+        '    "No game found in this folder. Pick a version below and download it here.": "مفيش لعبة في الفولدر ده. اختار إصدار من تحت وحمّله هنا.",',
+        '    "Cancel": "إلغاء",',
+        '    "Stop game": "إيقاف اللعبة",',
+        '    "Copy log": "نسخ السجل",',
+        '    "Minimize": "تصغير",',
+        "    'Close the running game before switching accounts': 'اقفل اللعبة الشغالة قبل ما تغيّر الحساب',",
+        "    'Something went wrong. Details are in the log file.': 'حصلت مشكلة. التفاصيل في ملف السجل.',",
+        "    'Add an account first': 'أضف حساب الأول',",
+        "    'Log copied': 'تم نسخ السجل',",
+        "    'Blocky forest': 'غابة مكعبات',",
+        "    'Blocky desert': 'صحراء مكعبات',",
+        "    'Blocky cave': 'كهف مكعبات',",
+        "    'Blocky nether': 'نذر مكعبات',",
+        "    'Blocky snow': 'ثلج مكعبات',",
+        "    'Blocky sea': 'بحر مكعبات',",
+        "    'Dusk ridge': 'سلسلة الغروب',",
+        "    'Aurora': 'شفق قطبي',",
+        "    'Nebula': 'سديم',",
+        "    'Ocean glow': 'وهج المحيط',",
+        "    'Midnight': 'منتصف الليل',",
+        "    'Obsidian': 'أوبسيديان',",
+        "    'Ember': 'جمر',",
+        "    'Ocean': 'محيط',",
+        "    'Rose': 'وردي',",
+        "    'Pure Minecraft': 'ماين كرافت نقي',",
+        "    'Light and fast mods': 'مودات خفيفة وسريعة',",
+        "    'Classic big mods': 'مودات كبيرة كلاسيك',",
+        "    'Modern Forge': 'فورج حديث',",
+        "    'Fabric-compatible': 'متوافق مع فابريك',",
+        "    'My survival world': 'عالم السرفايفل بتاعي',",
+        "    'Loading versions': 'جاري تحميل الإصدارات',",
+        "    'No versions found': 'مفيش إصدارات',",
+        "    'Could not load versions. Check your connection.': 'مقدرتش أحمّل الإصدارات. اتأكد من الإنترنت.',",
+        "    'Give the instance a name': 'اكتب اسم للنسخة',",
+        "    'Friends server': 'سيرفر الأصحاب',",
+        "    'Type': 'النوع',",
+        "    'Version': 'الإصدار',",
+        "    'Port': 'البورت',",
+        "    'Could not load versions': 'مقدرتش أحمّل الإصدارات',",
+        "    'Enter a name and accept the EULA to continue': 'اكتب اسم ووافق على الاتفاقية عشان تكمل',",
+        "    'Sign-in failed': 'فشل تسجيل الدخول',",
+        "    'Local profile': 'ملف محلي',",
+        "    'Played just now': 'اتلعبت دلوقتي',",
+        "    'Colours, background scene and art. Saved separately for each account.': 'الألوان والخلفية والرسومات. بتتحفظ لكل حساب لوحده.',",
+        "    'Java flags applied to every instance unless it sets its own.': 'إعدادات جافا لكل النسخ إلا لو النسخة ليها إعداداتها.',",
+        "    'Leave empty to let Spark Launcher download the right runtime for each version.': 'سيبه فاضي عشان Spark Launcher ينزّل جافا المناسبة لكل إصدار.',",
+        "    'Application (client) ID of your Azure app registration. It is public, not a secret.': 'معرّف تطبيق Azure (Client ID). هو عام ومش سري.',",
+        "    'Choose a background image': 'اختر صورة خلفية',",
+        "    'Select java executable': 'اختر ملف جافا',",
+        "    'That Java could not be started': 'مقدرتش أشغّل جافا دي',",
+        "    'Settings saved': 'تم حفظ الإعدادات',",
+        "    'Create instance': 'إنشاء نسخة',",
+        "    'Installing': 'جاري التثبيت',",
+        "    'Installed': 'متثبّتة',",
+        "    'Retry': 'إعادة المحاولة',",
+        "    'Create an instance first': 'اعمل نسخة الأول',",
+        "    'Default': 'الافتراضي',",
+        "    'Could not change that file': 'مقدرتش أغيّر الملف ده',",
+        "    'Could not remove that file': 'مقدرتش أحذف الملف ده',",
+        "    'Name cannot be empty': 'الاسم مينفعش يبقى فاضي',",
+        "    'Saved': 'تم الحفظ',",
+        "    'Stop the game before deleting this instance': 'اوقف اللعبة قبل ما تحذف النسخة دي',",
+        "    'Instance deleted': 'تم حذف النسخة',",
+        "    'No output yet.': 'مفيش مخرجات لسه.',",
+        "    'Choose a skin (PNG)': 'اختر سكن (PNG)',",
+        "    'A skin must be a 64x64 or 64x32 PNG': 'السكن لازم يكون PNG مقاس 64x64 أو 64x32',",
+        "    'Skin model': 'نوع السكن',",
+        "    'Skin updated': 'تم تحديث السكن',",
+        "    'Is this a slim (Alex-style, 3 pixel arms) skin?': 'هل ده سكن نحيف (شكل أليكس)؟',",
+        "    'GET STARTED': 'ابدأ',",
+        "    'Create your first instance': 'اعمل أول نسخة ليك',",
+        "    'Pick a version and a mod loader. Spark Launcher downloads everything it needs.': 'اختار إصدار ولودر. Spark Launcher بينزّل كل اللي محتاجه.',",
+        "    'CONTINUE PLAYING': 'كمّل لعب',",
+        "    'Welcome to Spark Launcher': 'أهلًا في Spark Launcher',",
+        "    'Stop the server first': 'اوقف السيرفر الأول',",
+        "    'STARTING': 'جاري البدء',",
+        "    'GAME RUNNING': 'اللعبة شغالة',",
+        "    'STOPPED': 'اتوقفت',",
+        "    'CLOSED': 'اتقفلت',",
+        "    'CRASHED': 'وقعت',",
+        "    'FAILED': 'فشلت',",
+        "    'CANCELLING': 'جاري الإلغاء',",
+        "    'Add account': 'إضافة حساب',",
+        "    'no playtime': 'مفيش وقت لعب',",
+        "    'no playtime yet': 'مفيش وقت لعب لسه',",
+        "    'Never played': 'لسه ماتلعبتش',",
+        "    'Played {n} min ago': 'اتلعبت من {n} دقيقة',",
+        "    'Played {n} h ago': 'اتلعبت من {n} ساعة',",
+        "    'Played {n} d ago': 'اتلعبت من {n} يوم',",
+        "    'Welcome back, {name}': 'أهلًا بيك، {name}',",
+        "    'Balanced': 'متوازن',",
+        "    'Performance': 'أداء',",
+        "    'Low memory': 'ذاكرة قليلة',",
+        "    'Custom': 'مخصص',",
+        "    'This computer has {total} GB of RAM. Spark Launcher suggests {rec} GB for most setups.': 'الجهاز ده فيه {total} جيجا رام. Spark Launcher بيقترح {rec} جيجا لأغلب الحالات.',",
+        "    'Java {version} works': 'جافا {version} شغالة',",
+        "    'by {author}': 'بواسطة {author}',",
+        "    '{count} downloads': '{count} تحميل',",
+        "    '{name} installed': 'تم تثبيت {name}',",
+        "    '{name} is ready': '{name} جاهز',",
+        "    '{name} added': 'تمت إضافة {name}',",
+        "    'Launching {name}': 'جاري تشغيل {name}',",
+        "    'Open {uri}, enter this code, and approve the sign-in. This window closes when it finishes.': 'افتح {uri} واكتب الكود ووافق على تسجيل الدخول. الشاشة دي بتتقفل لما يخلص.',",
+        "    'Not needed': 'مش مطلوب',",
+        "    'Search': 'بحث',",
+        "    'Name': 'الاسم',",
+        "    'Folder': 'المجلد',",
+        "    'Memory': 'الذاكرة',",
+        "    'No servers yet. Create one to host a world for friends.': 'مفيش سيرفرات لسه. اعمل واحد عشان تشغّل عالم لأصحابك.',",
+        "    'Running': 'شغّال',",
+        "    'Working': 'جاري العمل',",
+        "    'Test': 'اختبار',",
+        '    "Folder not found": "الفولدر مش موجود",',
+        '    "Worlds": "العوالم",',
+        '    "Worlds saved in this instance. Delete moves a world to the trash folder.": "العوالم المحفوظة في النسخة دي. الحذف بينقل العالم لمجلد المحذوفات.",',
+        '    "No worlds yet. Start this instance and create a world in the game.": "مفيش عوالم لسه. شغّل النسخة واعمل عالم جوّه اللعبة.",',
+        '    "Rename": "تغيير الاسم",',
+        '    "Edit": "تعديل",',
+        '    "Backup": "نسخة احتياطية",',
+        '    "Could not read this world": "مقدرتش أقرأ العالم ده",',
+        '    "Survival": "سرفايفل",',
+        '    "Creative": "كرياتيف",',
+        '    "Adventure": "أدفنشر",',
+        '    "Spectator": "سبكتيتور",',
+        '    "Hardcore": "هاردكور",',
+        '    "Peaceful": "هادي",',
+        '    "Easy": "سهل",',
+        '    "Normal": "عادي",',
+        '    "Hard": "صعب",',
+        '    "World renamed": "تم تغيير اسم العالم",',
+        '    "World updated": "تم تحديث العالم",',
+        '    "World duplicated": "تم نسخ العالم",',
+        '    "Could not change that world": "مقدرتش أغيّر العالم ده",',
+        '    "Backing up {name}": "جاري عمل نسخة احتياطية من {name}",',
+        '    "Backing up world": "جاري النسخ الاحتياطي",',
+        '    "Copying {name}": "جاري نسخ {name}",',
+        '    "Backup saved to {path}": "النسخة الاحتياطية اتحفظت في {path}",',
+        '    "{name} will be moved to the launcher\'s trash folder, not erased, so you can put it back.": "{name} هيتنقل لمجلد المحذوفات في اللانشر، مش هيتمسح خالص، فتقدر ترجّعه.",',
+        '    "Delete this world?": "تحذف العالم ده؟",',
+        '    "Move to trash": "انقل للمحذوفات",',
+        '    "Trash folder": "مجلد المحذوفات",',
+        '    "Start the game in demo mode": "شغّل اللعبة في وضع الديمو",',
+        '    "Adds the official Minecraft demo flag, so a version can be tried without owning the game.": "بيضيف علم الديمو الرسمي في ماين كرافت، عشان تجرب أي إصدار من غير ما تكون مالك اللعبة.",',
+        '    "Moved to the trash folder: {path}": "اتنقل لمجلد المحذوفات: {path}",',
+        '    "Stop the game before changing worlds": "اوقف اللعبة قبل ما تغيّر العوالم",',
+        '    "{n} worlds": "{n} عوالم",',
+        '    "Rename world": "تغيير اسم العالم",',
+        '    "Edit world": "تعديل العالم",',
+        '    "The world folder is renamed to match.": "فولدر العالم بيتغيّر اسمه كمان.",',
+        '    "Game mode": "نمط اللعب",',
+        '    "Difficulty": "الصعوبة",',
+        '    "Allow cheats (commands)": "السماح بالأوامر (شيتس)",',
+        '    "Hardcore mode": "وضع الهاردكور",',
+        '    "The changes take effect the next time the world loads.": "التغييرات بتظهر أول ما العالم يتحمّل تاني.",',
+        '    "Keep the name under 64 characters": "خلي الاسم أقل من 64 حرف",',
+        '    "Never played": "لسه ماتلعبتش",',
+        '}',
+        '',
+        'TABLES = {"ar": AR}',
+        'current = "en"',
+        '',
+        '',
+        'def set_language(code: str) -> None:',
+        '    global current',
+        '    current = code if code in LANGUAGES else "en"',
+        '',
+        '',
+        'def is_rtl() -> bool:',
+        '    return current == "ar"',
+        '',
+        '',
+        'def trf(text: str, **values) -> str:',
+        '    return tr(text).format(**values)',
+        '',
+        '',
+        'def tr(text: str) -> str:',
+        '    table = TABLES.get(current)',
+        '    if not table or not text:',
+        '        return text',
+        '    return table.get(text, text)',
+    ])),
+    'spark_launcher.core.importer': (False, "\n".join([
+        'import json',
+        'import re',
+        'from dataclasses import dataclass',
+        'from pathlib import Path',
+        'from typing import List, Optional',
+        '',
+        'from spark_launcher.core.logs import get',
+        '',
+        'log = get("importer")',
+        '',
+        'LOADER_MARKERS = (',
+        '    ("neoforge", ("net.neoforged",)),',
+        '    ("quilt", ("org.quiltmc:quilt-loader", "org.quiltmc.loader")),',
+        '    ("fabric", ("net.fabricmc:fabric-loader", "net.fabricmc.loader")),',
+        '    ("forge", ("net.minecraftforge", "cpw.mods")),',
+        ')',
+        'RELEASE = re.compile(r"^\\d+\\.\\d+(\\.\\d+)?$")',
+        '',
+        '',
+        '@dataclass',
+        'class Detected:',
+        '    version_id: str',
+        '    mc_version: str',
+        '    loader: str',
+        '    loader_version: str',
+        '    modified: float',
+        '',
+        '    @property',
+        '    def label(self) -> str:',
+        '        names = {"vanilla": "Vanilla", "fabric": "Fabric", "forge": "Forge", "neoforge": "NeoForge", "quilt": "Quilt"}',
+        '        extra = f" {self.loader_version}" if self.loader_version else ""',
+        '        return f"{names[self.loader]}{extra}  ·  Minecraft {self.mc_version}  ({self.version_id})"',
+        '',
+        '',
+        'def find_root(folder: Path) -> Optional[Path]:',
+        '    candidates = [folder, folder / ".minecraft", folder / "minecraft", folder / "game"]',
+        '    for item in candidates:',
+        '        if (item / "versions").is_dir():',
+        '            return item',
+        '    return None',
+        '',
+        '',
+        'def _library_version(libraries: list, prefixes: tuple) -> str:',
+        '    for lib in libraries:',
+        '        name = str(lib.get("name", "")) if isinstance(lib, dict) else ""',
+        '        for prefix in prefixes:',
+        '            if name.startswith(prefix.rstrip(":") + ":") or name.startswith(prefix):',
+        '                parts = name.split(":")',
+        '                if len(parts) >= 3:',
+        '                    return parts[2]',
+        '    return ""',
+        '',
+        '',
+        'def _classify(data: dict, version_id: str) -> tuple:',
+        '    libraries = data.get("libraries", []) or []',
+        '    names = " ".join(str(l.get("name", "")) for l in libraries if isinstance(l, dict))',
+        '    blob = f"{names} {data.get(\'mainClass\', \'\')} {version_id.lower()}"',
+        '    lowered = blob.lower()',
+        '    for loader, markers in LOADER_MARKERS:',
+        '        if any(m.lower() in lowered for m in markers) or (loader != "forge" and loader in version_id.lower()):',
+        '            if loader == "fabric" and "quilt" in lowered:',
+        '                continue',
+        '            return loader, markers',
+        '    if "forge" in version_id.lower():',
+        '        return "forge", ("net.minecraftforge",)',
+        '    return "vanilla", ()',
+        '',
+        '',
+        'def _loader_version(loader: str, version_id: str, libraries: list) -> str:',
+        '    if loader == "fabric":',
+        '        found = _library_version(libraries, ("net.fabricmc:fabric-loader",))',
+        '        if not found:',
+        '            match = re.match(r"fabric-loader-([\\d.]+)-", version_id)',
+        '            found = match.group(1) if match else ""',
+        '        return found',
+        '    if loader == "quilt":',
+        '        return _library_version(libraries, ("org.quiltmc:quilt-loader",))',
+        '    if loader == "neoforge":',
+        '        found = re.search(r"neoforge-([\\d.]+(?:-beta)?)", version_id)',
+        '        return found.group(1) if found else _library_version(libraries, ("net.neoforged:neoforge", "net.neoforged:forge"))',
+        '    if loader == "forge":',
+        '        found = re.search(r"forge-([\\d.]+)", version_id)',
+        '        return found.group(1) if found else _library_version(libraries, ("net.minecraftforge:forge", "net.minecraftforge:fmlloader"))',
+        '    return ""',
+        '',
+        '',
+        'def _mc_version(data: dict, version_id: str, loader: str) -> str:',
+        '    inherited = data.get("inheritsFrom")',
+        '    if isinstance(inherited, str) and inherited:',
+        '        return inherited',
+        '    jar = data.get("jar")',
+        '    if isinstance(jar, str) and jar:',
+        '        return jar',
+        '    for value in (version_id, str(data.get("id", "")), str(data.get("assets", ""))):',
+        '        if RELEASE.match(value):',
+        '            return value',
+        '    found = re.search(r"(\\d+\\.\\d+(?:\\.\\d+)?)", version_id)',
+        '    return found.group(1) if found else version_id',
+        '',
+        '',
+        'def scan(root: Path) -> List[Detected]:',
+        '    result = []',
+        '    versions = root / "versions"',
+        '    if not versions.is_dir():',
+        '        return result',
+        '    for entry in versions.iterdir():',
+        '        manifest = entry / f"{entry.name}.json"',
+        '        if not manifest.is_file():',
+        '            continue',
+        '        try:',
+        '            data = json.loads(manifest.read_text(encoding="utf-8"))',
+        '        except (OSError, ValueError):',
+        '            log.warning("unreadable version file %s", manifest)',
+        '            continue',
+        '        if not isinstance(data, dict):',
+        '            continue',
+        '        version_id = str(data.get("id") or entry.name)',
+        '        loader, _ = _classify(data, version_id)',
+        '        libraries = data.get("libraries", []) or []',
+        '        result.append(Detected(',
+        '            version_id=version_id,',
+        '            mc_version=_mc_version(data, version_id, loader),',
+        '            loader=loader,',
+        '            loader_version=_loader_version(loader, version_id, libraries),',
+        '            modified=manifest.stat().st_mtime,',
+        '        ))',
+        '    preferred = _last_used(root)',
+        '    result.sort(key=lambda d: (d.version_id == preferred, d.loader != "vanilla", d.modified), reverse=True)',
+        '    return result',
+        '',
+        '',
+        'def _last_used(root: Path) -> str:',
+        '    try:',
+        '        data = json.loads((root / "launcher_profiles.json").read_text(encoding="utf-8"))',
+        '        best, stamp = "", ""',
+        '        for profile in (data.get("profiles") or {}).values():',
+        '            last = str(profile.get("lastUsed", ""))',
+        '            if last >= stamp and profile.get("lastVersionId"):',
+        '                best, stamp = str(profile["lastVersionId"]), last',
+        '        return best',
+        '    except (OSError, ValueError, AttributeError):',
+        '        return ""',
+    ])),
+    'spark_launcher.core.installer': (False, "\n".join([
+        'from typing import Callable, Optional',
+        '',
+        'import minecraft_launcher_lib as mll',
+        'from minecraft_launcher_lib import mod_loader',
+        '',
+        'from spark_launcher.core import instances, java, paths',
+        'from spark_launcher.core.errors import InstallError',
+        'from spark_launcher.core.logs import get',
+        '',
+        'log = get("installer")',
+        'Progress = Callable[[str, int, int], None]',
+        '',
+        '',
+        'def _callbacks(progress: Optional[Progress]) -> dict:',
+        '    state = {"status": "", "max": 0}',
+        '',
+        '    def set_status(text: str) -> None:',
+        '        state["status"] = text',
+        '        if progress:',
+        '            progress(text, 0, 0)',
+        '',
+        '    def set_max(value: int) -> None:',
+        '        state["max"] = value',
+        '',
+        '    def set_progress(value: int) -> None:',
+        '        if progress:',
+        '            progress(state["status"], value, state["max"])',
+        '',
+        '    return {"setStatus": set_status, "setMax": set_max, "setProgress": set_progress}',
+        '',
+        '',
+        'def install_instance(instance: instances.Instance, progress: Optional[Progress] = None) -> instances.Instance:',
+        '    mc_dir = str(instance.mc_root)',
+        '    callbacks = _callbacks(progress)',
+        '    try:',
+        '        if instance.loader == "vanilla":',
+        '            mll.install.install_minecraft_version(instance.mc_version, mc_dir, callback=callbacks)',
+        '            instance.version_id = instance.mc_version',
+        '        else:',
+        '            runtime = java.ensure_runtime(instance.mc_version, callbacks)',
+        '            loader = mod_loader.get_mod_loader(instance.loader)',
+        '            if not loader.is_minecraft_version_supported(instance.mc_version):',
+        '                raise InstallError(f"{instance.loader} does not support {instance.mc_version}")',
+        '            version_id = loader.install(',
+        '                instance.mc_version,',
+        '                mc_dir,',
+        '                loader_version=instance.loader_version or None,',
+        '                callback=callbacks,',
+        '                java=runtime,',
+        '            )',
+        '            instance.version_id = version_id',
+        '        java.ensure_runtime(instance.mc_version, callbacks)',
+        '    except InstallError:',
+        '        raise',
+        '    except Exception as exc:',
+        '        log.exception("install failed for %s", instance.id)',
+        '        raise InstallError(f"Installation failed: {exc}") from exc',
+        '    instance.installed = True',
+        '    if not instance.loader_version and instance.loader != "vanilla":',
+        '        instance.loader_version = instances.loader_version_of(instance.version_id, instance.loader)',
+        '    instances.save(instance)',
+        '    return instance',
+        '',
+        '',
+        'def is_installed(instance: instances.Instance) -> bool:',
+        '    if not instance.installed:',
+        '        return False',
+        '    version_json = instance.mc_root / "versions" / instance.launch_id / f"{instance.launch_id}.json"',
+        '    return version_json.exists()',
+    ])),
+    'spark_launcher.core.instances': (False, "\n".join([
+        'import re',
+        'import shutil',
+        'import time',
+        'import uuid',
+        'from dataclasses import asdict, dataclass, field, fields',
+        'from pathlib import Path',
+        'from typing import List, Optional',
+        '',
+        'from spark_launcher.core import paths',
+        'from spark_launcher.core.jsonio import read_json, write_json',
+        '',
+        '_SAFE = re.compile(r"[^A-Za-z0-9._-]+")',
+        '',
+        '',
+        '@dataclass',
+        'class Instance:',
+        '    id: str',
+        '    name: str',
+        '    mc_version: str',
+        '    loader: str = "vanilla"',
+        '    loader_version: str = ""',
+        '    version_id: str = ""',
+        '    ram_mb: int = 0',
+        '    jvm_args: str = ""',
+        '    java_path: str = ""',
+        '    created: float = field(default_factory=time.time)',
+        '    last_played: float = 0.0',
+        '    play_seconds: int = 0',
+        '    installed: bool = False',
+        '    source: str = ""',
+        '    owned: bool = False',
+        '',
+        '    @property',
+        '    def root(self) -> Path:',
+        '        return paths.instances_dir() / self.id',
+        '',
+        '    @property',
+        '    def game_dir(self) -> Path:',
+        '        path = Path(self.source) if self.source else self.root / "game"',
+        '        path.mkdir(parents=True, exist_ok=True)',
+        '        return path',
+        '',
+        '    @property',
+        '    def mc_root(self) -> Path:',
+        '        return Path(self.source) if self.source else paths.minecraft_dir()',
+        '',
+        '    @property',
+        '    def imported(self) -> bool:',
+        '        return bool(self.source)',
+        '',
+        '    def content_dir(self, kind: str) -> Path:',
+        '        names = {"mod": "mods", "resourcepack": "resourcepacks", "shader": "shaderpacks"}',
+        '        path = self.game_dir / names[kind]',
+        '        path.mkdir(parents=True, exist_ok=True)',
+        '        return path',
+        '',
+        '    @property',
+        '    def launch_id(self) -> str:',
+        '        return self.version_id or self.mc_version',
+        '',
+        '',
+        'def loader_version_of(version_id: str, loader: str) -> str:',
+        '    prefixes = {"fabric": "fabric-loader-", "quilt": "quilt-loader-"}',
+        '    prefix = prefixes.get(loader)',
+        '    if prefix and version_id.startswith(prefix):',
+        '        rest = version_id[len(prefix):]',
+        '        return rest.rsplit("-", 1)[0] if "-" in rest else rest',
+        '    if loader in ("forge", "neoforge") and f"-{loader}-" in version_id:',
+        '        return version_id.split(f"-{loader}-", 1)[1]',
+        '    return ""',
+        '',
+        '',
+        'def _meta(instance_id: str) -> Path:',
+        '    return paths.instances_dir() / instance_id / "instance.json"',
+        '',
+        '',
+        'def _slug(name: str) -> str:',
+        '    base = _SAFE.sub("-", name).strip("-.").lower() or "instance"',
+        '    return base[:40]',
+        '',
+        '',
+        'def new_id(name: str) -> str:',
+        '    base = _slug(name)',
+        '    candidate = base',
+        '    while (paths.instances_dir() / candidate).exists():',
+        '        candidate = f"{base}-{uuid.uuid4().hex[:4]}"',
+        '    return candidate',
+        '',
+        '',
+        'def load_all() -> List[Instance]:',
+        '    result = []',
+        '    names = {f.name for f in fields(Instance)}',
+        '    for child in sorted(paths.instances_dir().iterdir()):',
+        '        if not child.is_dir():',
+        '            continue',
+        '        raw = read_json(child / "instance.json", None)',
+        '        if not isinstance(raw, dict) or "id" not in raw or "name" not in raw or "mc_version" not in raw:',
+        '            continue',
+        '        try:',
+        '            item = Instance(**{k: v for k, v in raw.items() if k in names})',
+        '        except TypeError:',
+        '            continue',
+        '        if not item.loader_version and item.version_id and item.loader != "vanilla":',
+        '            item.loader_version = loader_version_of(item.version_id, item.loader)',
+        '        result.append(item)',
+        '    result.sort(key=lambda i: (i.last_played, i.created), reverse=True)',
+        '    return result',
+        '',
+        '',
+        'def get(instance_id: str) -> Optional[Instance]:',
+        '    for item in load_all():',
+        '        if item.id == instance_id:',
+        '            return item',
+        '    return None',
+        '',
+        '',
+        'def save(instance: Instance) -> None:',
+        '    write_json(_meta(instance.id), asdict(instance))',
+        '',
+        '',
+        'def create(name: str, mc_version: str, loader: str = "vanilla", loader_version: str = "") -> Instance:',
+        '    name = name.strip()',
+        '    if not name:',
+        '        raise ValueError("Name is required")',
+        '    instance = Instance(id=new_id(name), name=name, mc_version=mc_version, loader=loader, loader_version=loader_version)',
+        '    instance.game_dir',
+        '    save(instance)',
+        '    return instance',
+        '',
+        '',
+        'def add_imported(name: str, source: str, mc_version: str, loader: str, loader_version: str, version_id: str) -> Instance:',
+        '    instance = Instance(id=new_id(name), name=name.strip() or "Imported", mc_version=mc_version, loader=loader,',
+        '                        loader_version=loader_version, version_id=version_id, installed=True, source=source)',
+        '    save(instance)',
+        '    return instance',
+        '',
+        '',
+        'def duplicate(instance: Instance) -> Instance:',
+        '    clone = Instance(**asdict(instance))',
+        '    clone.name = f"{instance.name} copy"',
+        '    clone.id = new_id(clone.name)',
+        '    clone.created = time.time()',
+        '    clone.last_played = 0.0',
+        '    clone.play_seconds = 0',
+        '    shutil.copytree(instance.root, clone.root)',
+        '    save(clone)',
+        '    return clone',
+        '',
+        '',
+        'def _remove_tree(path: Path) -> None:',
+        '    target = path.resolve()',
+        '    home = Path.home().resolve()',
+        '    instances_root = paths.instances_dir().resolve()',
+        '    if target == Path("/").resolve() or target == home or target == home / ".minecraft":',
+        '        return',
+        '    if target == instances_root or instances_root.is_relative_to(target):',
+        '        return',
+        '    if len(target.parts) <= 3:',
+        '        return',
+        '    shutil.rmtree(target, ignore_errors=True)',
+        '',
+        '',
+        'def removable_files(instance: Instance) -> tuple:',
+        '    if not instance.source:',
+        '        return False, "this instance has no folder of its own"',
+        '    source = Path(instance.source)',
+        '    if source.is_symlink():',
+        '        return False, "the folder is a link to somewhere else"',
+        '    try:',
+        '        target = source.resolve()',
+        '    except OSError:',
+        '        return False, "the folder path cannot be resolved"',
+        '    home = Path.home().resolve()',
+        '    instances_root = paths.instances_dir().resolve()',
+        '    if target == Path("/").resolve() or target == home or target == home / ".minecraft":',
+        '        return False, "the folder is the user profile or a system folder"',
+        '    if target == instances_root or instances_root.is_relative_to(target):',
+        '        return False, "the folder contains the launcher\'s own data"',
+        '    if len(target.parts) <= 3:',
+        '        return False, "the folder is too close to the drive root"',
+        '    if not instance.owned:',
+        '        return False, "the launcher did not create this folder"',
+        '    if not (target / "versions").is_dir():',
+        '        return False, "the folder does not look like an install the launcher made"',
+        '    for other in load_all():',
+        '        if other.id == instance.id or not other.source:',
+        '            continue',
+        '        try:',
+        '            other_path = Path(other.source).resolve()',
+        '        except OSError:',
+        '            continue',
+        '        if other_path == target or other_path.is_relative_to(target):',
+        '            return False, "another instance keeps its files in this folder"',
+        '    saves = target / "saves"',
+        '    if saves.is_symlink():',
+        '        return False, "the worlds folder is a link to somewhere else"',
+        '    return True, ""',
+        '',
+        '',
+        'def delete(instance: Instance, remove_files: bool = True) -> None:',
+        '    root = instance.root.resolve()',
+        '    if root.parent != paths.instances_dir().resolve():',
+        '        raise ValueError("Refusing to delete outside the instances folder")',
+        '    allowed = False',
+        '    if remove_files:',
+        '        allowed, _reason = removable_files(instance)',
+        '    shutil.rmtree(root, ignore_errors=True)',
+        '    if allowed:',
+        '        _remove_tree(Path(instance.source))',
+        '',
+        '',
+        'def update(instance: Instance, mc_version: str, loader: str, loader_version: str = "", progress=None) -> Instance:',
+        '    from spark_launcher.core import installer',
+        '',
+        '    current = (instance.mc_version, instance.loader, instance.loader_version)',
+        '    wanted = (mc_version, loader, loader_version)',
+        '    if current == wanted and instance.installed:',
+        '        return instance',
+        '    instance.mc_version = mc_version',
+        '    instance.loader = loader',
+        '    instance.loader_version = loader_version',
+        '    instance.version_id = ""',
+        '    instance.installed = False',
+        '    save(instance)',
+        '    installer.install_instance(instance, progress)',
+        '    return instance',
+        '',
+        '',
+        'def list_content(instance: Instance, kind: str) -> List[Path]:',
+        '    folder = instance.content_dir(kind)',
+        '    return sorted((p for p in folder.iterdir() if p.is_file() and p.suffix in (".jar", ".zip", ".disabled")), key=lambda p: p.name.lower())',
+        '',
+        '',
+        'def set_content_enabled(path: Path, enabled: bool) -> Path:',
+        '    if enabled and path.suffix == ".disabled":',
+        '        target = path.with_suffix("")',
+        '    elif not enabled and path.suffix != ".disabled":',
+        '        target = Path(str(path) + ".disabled")',
+        '    else:',
+        '        return path',
+        '    path.rename(target)',
+        '    return target',
+    ])),
+    'spark_launcher.core.java': (False, "\n".join([
+        'import re',
+        'import shutil',
+        'import subprocess',
+        'from pathlib import Path',
+        'from typing import Callable, Optional',
+        '',
+        'import minecraft_launcher_lib as mll',
+        '',
+        'from spark_launcher.core import paths, versions',
+        'from spark_launcher.core.errors import InstallError',
+        '',
+        '_VERSION_RE = re.compile(r\'version "(\\d+)(?:\\.(\\d+))?\')',
+        '',
+        '',
+        'def runtime_executable(component: str) -> Optional[str]:',
+        '    return mll.runtime.get_executable_path(component, str(paths.minecraft_dir()))',
+        '',
+        '',
+        'def ensure_runtime(mc_version: str, callback: Optional[dict] = None) -> str:',
+        '    component = versions.java_component(mc_version)',
+        '    exe = runtime_executable(component)',
+        '    if exe and Path(exe).exists():',
+        '        return exe',
+        '    try:',
+        '        mll.runtime.install_jvm_runtime(component, str(paths.minecraft_dir()), callback=callback)',
+        '    except Exception as exc:',
+        '        raise InstallError(f"Could not install Java runtime {component}") from exc',
+        '    exe = runtime_executable(component)',
+        '    if not exe or not Path(exe).exists():',
+        '        raise InstallError(f"Java runtime {component} is not available for this platform")',
+        '    return exe',
+        '',
+        '',
+        'def resolve(instance_java: str, global_java: str, mc_version: str, callback: Optional[dict] = None) -> str:',
+        '    for candidate in (instance_java, global_java):',
+        '        if candidate and Path(candidate).exists():',
+        '            return candidate',
+        '    return ensure_runtime(mc_version, callback)',
+        '',
+        '',
+        'def probe(path: str) -> Optional[int]:',
+        '    exe = path or shutil.which("java")',
+        '    if not exe:',
+        '        return None',
+        '    try:',
+        '        result = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=15)',
+        '    except (OSError, subprocess.SubprocessError):',
+        '        return None',
+        '    match = _VERSION_RE.search(result.stderr or result.stdout or "")',
+        '    if not match:',
+        '        return None',
+        '    major, minor = int(match.group(1)), match.group(2)',
+        '    return int(minor) if major == 1 and minor else major',
+    ])),
+    'spark_launcher.core.jsonio': (False, "\n".join([
+        'import json',
+        'import os',
+        'import tempfile',
+        'from pathlib import Path',
+        'from typing import Any',
+        '',
+        '',
+        'def read_json(path: Path, default: Any) -> Any:',
+        '    try:',
+        '        with open(path, "r", encoding="utf-8") as handle:',
+        '            return json.load(handle)',
+        '    except FileNotFoundError:',
+        '        return default',
+        '    except (json.JSONDecodeError, OSError):',
+        '        backup = Path(str(path) + ".broken")',
+        '        try:',
+        '            os.replace(path, backup)',
+        '        except OSError:',
+        '            pass',
+        '        return default',
+        '',
+        '',
+        'def write_json(path: Path, data: Any) -> None:',
+        '    path.parent.mkdir(parents=True, exist_ok=True)',
+        '    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")',
+        '    try:',
+        '        with os.fdopen(fd, "w", encoding="utf-8") as handle:',
+        '            json.dump(data, handle, indent=2, ensure_ascii=False)',
+        '        os.replace(tmp, path)',
+        '    except BaseException:',
+        '        try:',
+        '            os.unlink(tmp)',
+        '        except OSError:',
+        '            pass',
+        '        raise',
+    ])),
+    'spark_launcher.core.jvm': (False, "\n".join([
+        'from typing import List',
+        '',
+        'BALANCED = [',
+        '    "-XX:+UseG1GC",',
+        '    "-XX:+ParallelRefProcEnabled",',
+        '    "-XX:MaxGCPauseMillis=200",',
+        '    "-XX:+DisableExplicitGC",',
+        '    "-XX:+AlwaysPreTouch",',
+        '    "-XX:G1HeapRegionSize=8M",',
+        ']',
+        '',
+        'PERFORMANCE = [',
+        '    "-XX:+UseG1GC",',
+        '    "-XX:+ParallelRefProcEnabled",',
+        '    "-XX:MaxGCPauseMillis=130",',
+        '    "-XX:+UnlockExperimentalVMOptions",',
+        '    "-XX:+DisableExplicitGC",',
+        '    "-XX:+AlwaysPreTouch",',
+        '    "-XX:G1NewSizePercent=30",',
+        '    "-XX:G1MaxNewSizePercent=40",',
+        '    "-XX:G1HeapRegionSize=8M",',
+        '    "-XX:G1ReservePercent=20",',
+        '    "-XX:G1HeapWastePercent=5",',
+        '    "-XX:G1MixedGCCountTarget=4",',
+        '    "-XX:InitiatingHeapOccupancyPercent=15",',
+        '    "-XX:G1MixedGCLiveThresholdPercent=90",',
+        '    "-XX:G1RSetUpdatingPauseTimePercent=5",',
+        '    "-XX:SurvivorRatio=32",',
+        '    "-XX:+PerfDisableSharedMem",',
+        '    "-XX:MaxTenuringThreshold=1",',
+        ']',
+        '',
+        'LOW_MEMORY = [',
+        '    "-XX:+UseSerialGC",',
+        '    "-XX:+DisableExplicitGC",',
+        '    "-XX:MinHeapFreeRatio=10",',
+        '    "-XX:MaxHeapFreeRatio=30",',
+        ']',
+        '',
+        'PRESET_LABELS = {',
+        '    "balanced": "Balanced",',
+        '    "performance": "Performance",',
+        '    "low_memory": "Low memory",',
+        '    "custom": "Custom",',
+        '}',
+        '',
+        '',
+        'def split_args(text: str) -> List[str]:',
+        '    return [part for part in text.split() if part.startswith("-")]',
+        '',
+        '',
+        'def build(ram_mb: int, preset: str, custom: str = "", instance_args: str = "") -> List[str]:',
+        '    ram_mb = max(512, int(ram_mb))',
+        '    if preset == "performance":',
+        '        base = list(PERFORMANCE)',
+        '    elif preset == "low_memory":',
+        '        base = list(LOW_MEMORY)',
+        '    elif preset == "custom":',
+        '        base = split_args(custom)',
+        '    else:',
+        '        base = list(BALANCED)',
+        '    if preset == "low_memory":',
+        '        heap = [f"-Xms{min(ram_mb, 512)}M", f"-Xmx{ram_mb}M"]',
+        '    else:',
+        '        heap = [f"-Xms{ram_mb}M", f"-Xmx{ram_mb}M"]',
+        '    extra = split_args(instance_args)',
+        '    heap_flags = ("-Xms", "-Xmx")',
+        '    extra = [a for a in extra if not a.startswith(heap_flags)]',
+        '    base = [a for a in base if not a.startswith(heap_flags)]',
+        '    return heap + base + extra',
+    ])),
+    'spark_launcher.core.launcher': (False, "\n".join([
+        'import subprocess',
+        'import sys',
+        'import threading',
+        'import time',
+        'from typing import Callable, List, Optional',
+        '',
+        'import minecraft_launcher_lib as mll',
+        '',
+        'from spark_launcher import APP_NAME, __version__',
+        'from spark_launcher.core import accounts, instances, java, jvm, paths',
+        'from spark_launcher.core.errors import LaunchError',
+        'from spark_launcher.core.logs import get',
+        'from spark_launcher.core.settings import Settings',
+        '',
+        'log = get("launcher")',
+        '',
+        '',
+        'def build_command(instance: instances.Instance, session: accounts.Session, settings: Settings,',
+        '                  java_exe: str, server: str = "") -> List[str]:',
+        '    ram = instance.ram_mb or settings.default_ram_mb',
+        '    args = jvm.build(ram, settings.jvm_preset, settings.custom_jvm_args, instance.jvm_args)',
+        '    options = {',
+        '        "username": session.username,',
+        '        "uuid": session.uuid,',
+        '        "token": session.token,',
+        '        "executablePath": java_exe,',
+        '        "jvmArguments": args,',
+        '        "launcherName": APP_NAME,',
+        '        "launcherVersion": __version__,',
+        '        "gameDirectory": str(instance.game_dir),',
+        '        "demo": bool(settings.demo_mode),',
+        '    }',
+        '    if server:',
+        '        host, _, port = server.partition(":")',
+        '        options["server"] = host',
+        '        if port.isdigit():',
+        '            options["port"] = port',
+        '    try:',
+        '        return mll.command.get_minecraft_command(instance.launch_id, str(instance.mc_root), options)',
+        '    except Exception as exc:',
+        '        log.exception("could not build launch command")',
+        '        raise LaunchError(f"Could not prepare the game: {exc}") from exc',
+        '',
+        '',
+        'SECRET_FLAGS = {"--accessToken", "--clientId", "--xuid"}',
+        '',
+        '',
+        'def _masked(command: List[str]) -> List[str]:',
+        '    result = []',
+        '    hide = False',
+        '    for part in command:',
+        '        if hide:',
+        '            result.append("********")',
+        '            hide = False',
+        '            continue',
+        '        result.append(part)',
+        '        if part in SECRET_FLAGS:',
+        '            hide = True',
+        '    return result',
+        '',
+        '',
+        'class GameProcess:',
+        '    def __init__(self, instance: instances.Instance, proc: subprocess.Popen,',
+        '                 on_line: Optional[Callable[[str], None]], on_exit: Optional[Callable[[int, int], None]]):',
+        '        self.instance = instance',
+        '        self.proc = proc',
+        '        self.started = time.time()',
+        '        self._on_line = on_line',
+        '        self._on_exit = on_exit',
+        '        self._thread = threading.Thread(target=self._pump, daemon=True)',
+        '        self._thread.start()',
+        '',
+        '    def _pump(self) -> None:',
+        '        stream = self.proc.stdout',
+        '        if stream is not None:',
+        '            for line in stream:',
+        '                if self._on_line:',
+        '                    self._on_line(line.rstrip("\\r\\n"))',
+        '        code = self.proc.wait()',
+        '        elapsed = int(time.time() - self.started)',
+        '        current = instances.get(self.instance.id)',
+        '        if current is not None:',
+        '            current.play_seconds += elapsed',
+        '            instances.save(current)',
+        '        if self._on_exit:',
+        '            self._on_exit(code, elapsed)',
+        '',
+        '    def stop(self) -> None:',
+        '        if self.proc.poll() is None:',
+        '            self.proc.terminate()',
+        '',
+        '    @property',
+        '    def running(self) -> bool:',
+        '        return self.proc.poll() is None',
+        '',
+        '',
+        'def launch(instance: instances.Instance, session: accounts.Session, settings: Settings,',
+        '           on_line: Optional[Callable[[str], None]] = None,',
+        '           on_exit: Optional[Callable[[int, int], None]] = None, server: str = "") -> GameProcess:',
+        '    java_exe = java.resolve(instance.java_path, settings.java_path, instance.mc_version)',
+        '    command = build_command(instance, session, settings, java_exe, server)',
+        '    if on_line:',
+        '        on_line("Spark: java " + java_exe)',
+        '        on_line("$ " + " ".join(_masked(command)))',
+        '    flags = 0',
+        '    if sys.platform == "win32":',
+        '        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)',
+        '    try:',
+        '        proc = subprocess.Popen(',
+        '            command,',
+        '            cwd=str(instance.game_dir),',
+        '            stdout=subprocess.PIPE,',
+        '            stderr=subprocess.STDOUT,',
+        '            text=True,',
+        '            errors="replace",',
+        '            bufsize=1,',
+        '            creationflags=flags,',
+        '        )',
+        '    except OSError as exc:',
+        '        raise LaunchError(f"Could not start Java: {exc}") from exc',
+        '    instance.last_played = time.time()',
+        '    instances.save(instance)',
+        '    return GameProcess(instance, proc, on_line, on_exit)',
+    ])),
+    'spark_launcher.core.logs': (False, "\n".join([
+        'import logging',
+        'from logging.handlers import RotatingFileHandler',
+        '',
+        'from spark_launcher.core import paths',
+        '',
+        '_configured = False',
+        '',
+        '',
+        'def setup() -> logging.Logger:',
+        '    global _configured',
+        '    logger = logging.getLogger("spark_launcher")',
+        '    if _configured:',
+        '        return logger',
+        '    logger.setLevel(logging.INFO)',
+        '    handler = RotatingFileHandler(paths.logs_dir() / "spark-launcher.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")',
+        '    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))',
+        '    logger.addHandler(handler)',
+        '    _configured = True',
+        '    return logger',
+        '',
+        '',
+        'def get(name: str) -> logging.Logger:',
+        '    return logging.getLogger("spark_launcher." + name)',
+    ])),
+    'spark_launcher.core.modrinth': (False, "\n".join([
+        'import json',
+        'import tempfile',
+        'import zipfile',
+        'from dataclasses import dataclass',
+        'from pathlib import Path',
+        'from typing import Callable, List, Optional',
+        '',
+        'import minecraft_launcher_lib as mll',
+        '',
+        'from spark_launcher.core import instances, net as http, paths',
+        'from spark_launcher.core.errors import InstallError, NetworkError',
+        'from spark_launcher.core.logs import get',
+        '',
+        'log = get("modrinth")',
+        'API = "https://api.modrinth.com/v2"',
+        'KINDS = {"mod": "mod", "modpack": "modpack", "resourcepack": "resourcepack", "shader": "shader"}',
+        'LOADER_TAGS = {"fabric": "fabric", "forge": "forge", "neoforge": "neoforge", "quilt": "quilt"}',
+        '',
+        '',
+        '@dataclass',
+        'class Hit:',
+        '    project_id: str',
+        '    slug: str',
+        '    title: str',
+        '    author: str',
+        '    description: str',
+        '    downloads: int',
+        '    icon_url: str',
+        '    kind: str',
+        '    categories: List[str]',
+        '',
+        '',
+        'def search(query: str, kind: str = "mod", mc_version: str = "", loader: str = "",',
+        '           offset: int = 0, limit: int = 20, sort: str = "relevance") -> List[Hit]:',
+        '    facets = [[f"project_type:{KINDS[kind]}"]]',
+        '    if mc_version:',
+        '        facets.append([f"versions:{mc_version}"])',
+        '    if loader in LOADER_TAGS and kind in ("mod", "modpack"):',
+        '        facets.append([f"categories:{LOADER_TAGS[loader]}"])',
+        '    params = {"query": query, "facets": json.dumps(facets), "offset": offset, "limit": limit, "index": sort}',
+        '    data = http.get_json(f"{API}/search", params=params)',
+        '    hits = []',
+        '    for item in data.get("hits", []):',
+        '        hits.append(Hit(',
+        '            project_id=item["project_id"],',
+        '            slug=item.get("slug", ""),',
+        '            title=item.get("title", ""),',
+        '            author=item.get("author", ""),',
+        '            description=item.get("description", ""),',
+        '            downloads=int(item.get("downloads", 0)),',
+        '            icon_url=item.get("icon_url") or "",',
+        '            kind=kind,',
+        '            categories=list(item.get("display_categories") or item.get("categories") or []),',
+        '        ))',
+        '    return hits',
+        '',
+        '',
+        'def project_versions(project_id: str, mc_version: str = "", loader: str = "") -> List[dict]:',
+        '    params = {}',
+        '    if mc_version:',
+        '        params["game_versions"] = json.dumps([mc_version])',
+        '    if loader in LOADER_TAGS:',
+        '        params["loaders"] = json.dumps([LOADER_TAGS[loader]])',
+        '    return http.get_json(f"{API}/project/{project_id}/version", params=params)',
+        '',
+        '',
+        'def _primary(version: dict) -> dict:',
+        '    files = version.get("files") or []',
+        '    for item in files:',
+        '        if item.get("primary"):',
+        '            return item',
+        '    if not files:',
+        '        raise InstallError("This version has no downloadable file")',
+        '    return files[0]',
+        '',
+        '',
+        'def _safe_name(name: str) -> str:',
+        '    return Path(name).name',
+        '',
+        '',
+        'def install_content(instance: instances.Instance, project_id: str, kind: str,',
+        '                    progress: Optional[Callable[[str, int, int], None]] = None,',
+        '                    _seen: Optional[set] = None) -> List[Path]:',
+        '    seen = _seen if _seen is not None else set()',
+        '    if project_id in seen:',
+        '        return []',
+        '    seen.add(project_id)',
+        '    loader = instance.loader if kind == "mod" else ""',
+        '    candidates = project_versions(project_id, instance.mc_version, loader)',
+        '    if not candidates:',
+        '        raise InstallError(f"No compatible version for Minecraft {instance.mc_version}")',
+        '    chosen = next((v for v in candidates if v.get("version_type") == "release"), candidates[0])',
+        '    file = _primary(chosen)',
+        '    dest = instance.content_dir(kind) / _safe_name(file["filename"])',
+        '    hashes = file.get("hashes", {})',
+        '',
+        '    def report(done: int, total: int) -> None:',
+        '        if progress:',
+        '            progress(file["filename"], done, total)',
+        '',
+        '    http.download(file["url"], dest, sha512=hashes.get("sha512"), sha1=hashes.get("sha1"), progress=report)',
+        '    installed = [dest]',
+        '    if kind == "mod":',
+        '        for dep in chosen.get("dependencies", []):',
+        '            if dep.get("dependency_type") == "required" and dep.get("project_id"):',
+        '                try:',
+        '                    installed += install_content(instance, dep["project_id"], "mod", progress, seen)',
+        '                except (InstallError, NetworkError):',
+        '                    log.warning("dependency %s could not be installed", dep["project_id"])',
+        '    return installed',
+        '',
+        '',
+        'def install_modpack(project_id: str, name: str,',
+        '                    progress: Optional[Callable[[str, int, int], None]] = None) -> instances.Instance:',
+        '    versions = project_versions(project_id)',
+        '    if not versions:',
+        '        raise InstallError("This modpack has no versions")',
+        '    chosen = next((v for v in versions if v.get("version_type") == "release"), versions[0])',
+        '    file = _primary(chosen)',
+        '    if not file["filename"].endswith(".mrpack"):',
+        '        raise InstallError("This modpack is not in the Modrinth pack format")',
+        '    with tempfile.TemporaryDirectory() as tmp:',
+        '        pack = Path(tmp) / _safe_name(file["filename"])',
+        '        hashes = file.get("hashes", {})',
+        '        http.download(file["url"], pack, sha512=hashes.get("sha512"), sha1=hashes.get("sha1"),',
+        '                      progress=lambda d, t: progress and progress("Downloading pack", d, t))',
+        '        try:',
+        '            with zipfile.ZipFile(pack) as archive:',
+        '                index = json.loads(archive.read("modrinth.index.json"))',
+        '        except (zipfile.BadZipFile, KeyError, ValueError) as exc:',
+        '            raise InstallError("The modpack file is damaged") from exc',
+        '        deps = index.get("dependencies", {})',
+        '        mc_version = deps.get("minecraft", "")',
+        '        loader = "vanilla"',
+        '        loader_version = ""',
+        '        for key, tag in (("fabric-loader", "fabric"), ("quilt-loader", "quilt"), ("neoforge", "neoforge"), ("forge", "forge")):',
+        '            if key in deps:',
+        '                loader, loader_version = tag, deps[key]',
+        '                break',
+        '        instance = instances.create(name or index.get("name", "Modpack"), mc_version, loader, loader_version)',
+        '        state = {"status": "", "max": 0}',
+        '',
+        '        def set_status(text: str) -> None:',
+        '            state["status"] = text',
+        '            if progress:',
+        '                progress(text, 0, 0)',
+        '',
+        '        def set_max(value: int) -> None:',
+        '            state["max"] = value',
+        '',
+        '        def set_progress(value: int) -> None:',
+        '            if progress:',
+        '                progress(state["status"], value, state["max"])',
+        '',
+        '        try:',
+        '            mll.mrpack.install_mrpack(',
+        '                str(pack), str(paths.minecraft_dir()), str(instance.game_dir),',
+        '                callback={"setStatus": set_status, "setMax": set_max, "setProgress": set_progress},',
+        '            )',
+        '            instance.version_id = mll.mrpack.get_mrpack_launch_version(str(pack))',
+        '            instance.installed = True',
+        '            instances.save(instance)',
+        '        except Exception as exc:',
+        '            log.exception("modpack install failed")',
+        '            instances.delete(instance)',
+        '            raise InstallError(f"Modpack install failed: {exc}") from exc',
+        '    return instance',
+    ])),
+    'spark_launcher.core.net': (False, "\n".join([
+        'import hashlib',
+        'import os',
+        'from pathlib import Path',
+        'from typing import Callable, Optional',
+        '',
+        'import requests',
+        'from requests.adapters import HTTPAdapter',
+        'from urllib3.util.retry import Retry',
+        '',
+        'from spark_launcher import __version__',
+        'from spark_launcher.core.errors import NetworkError',
+        '',
+        'USER_AGENT = f"SparkLauncher/{__version__} (desktop launcher)"',
+        '_session: Optional[requests.Session] = None',
+        '',
+        '',
+        'def session() -> requests.Session:',
+        '    global _session',
+        '    if _session is None:',
+        '        s = requests.Session()',
+        '        retry = Retry(total=4, backoff_factor=0.6, status_forcelist=(429, 500, 502, 503, 504), allowed_methods=("GET", "HEAD"))',
+        '        adapter = HTTPAdapter(max_retries=retry, pool_maxsize=16)',
+        '        s.mount("https://", adapter)',
+        '        s.mount("http://", adapter)',
+        '        s.headers["User-Agent"] = USER_AGENT',
+        '        _session = s',
+        '    return _session',
+        '',
+        '',
+        'def get_json(url: str, params: Optional[dict] = None, timeout: float = 20):',
+        '    try:',
+        '        response = session().get(url, params=params, timeout=timeout)',
+        '        response.raise_for_status()',
+        '        return response.json()',
+        '    except (requests.RequestException, ValueError) as exc:',
+        '        raise NetworkError(f"Request failed: {url}") from exc',
+        '',
+        '',
+        'def download(url: str, dest: Path, sha1: Optional[str] = None, sha512: Optional[str] = None,',
+        '             progress: Optional[Callable[[int, int], None]] = None, timeout: float = 30) -> Path:',
+        '    dest.parent.mkdir(parents=True, exist_ok=True)',
+        '    part = Path(str(dest) + ".part")',
+        '    hashers = []',
+        '    if sha1:',
+        '        hashers.append((hashlib.sha1(), sha1.lower()))',
+        '    if sha512:',
+        '        hashers.append((hashlib.sha512(), sha512.lower()))',
+        '    try:',
+        '        with session().get(url, stream=True, timeout=timeout) as response:',
+        '            response.raise_for_status()',
+        '            total = int(response.headers.get("content-length") or 0)',
+        '            done = 0',
+        '            with open(part, "wb") as handle:',
+        '                for chunk in response.iter_content(chunk_size=262144):',
+        '                    if not chunk:',
+        '                        continue',
+        '                    handle.write(chunk)',
+        '                    for hasher, _ in hashers:',
+        '                        hasher.update(chunk)',
+        '                    done += len(chunk)',
+        '                    if progress:',
+        '                        progress(done, total)',
+        '    except (requests.RequestException, OSError) as exc:',
+        '        _remove(part)',
+        '        raise NetworkError(f"Download failed: {url}") from exc',
+        '    for hasher, expected in hashers:',
+        '        if hasher.hexdigest() != expected:',
+        '            _remove(part)',
+        '            raise NetworkError(f"Checksum mismatch for {dest.name}")',
+        '    os.replace(part, dest)',
+        '    return dest',
+        '',
+        '',
+        'def _remove(path: Path) -> None:',
+        '    try:',
+        '        os.unlink(path)',
+        '    except OSError:',
+        '        pass',
+    ])),
+    'spark_launcher.core.paths': (False, "\n".join([
+        'import os',
+        'import sys',
+        'from pathlib import Path',
+        '',
+        '',
+        'def data_dir() -> Path:',
+        '    override = os.environ.get("SPARK_LAUNCHER_HOME")',
+        '    if override:',
+        '        base = Path(override)',
+        '    elif sys.platform == "win32":',
+        '        base = Path(os.environ.get("APPDATA", str(Path.home()))) / "SparkLauncher"',
+        '    elif sys.platform == "darwin":',
+        '        base = Path.home() / "Library" / "Application Support" / "SparkLauncher"',
+        '    else:',
+        '        base = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "spark-launcher"',
+        '    base.mkdir(parents=True, exist_ok=True)',
+        '    return base',
+        '',
+        '',
+        '_profile = "default"',
+        '',
+        '',
+        'def set_profile(profile_id: str) -> None:',
+        '    global _profile',
+        '    _profile = profile_id or "default"',
+        '',
+        '',
+        'def current_profile() -> str:',
+        '    return _profile',
+        '',
+        '',
+        'def profile_dir(profile_id: str = "") -> Path:',
+        '    path = data_dir() / "profiles" / (profile_id or _profile)',
+        '    path.mkdir(parents=True, exist_ok=True)',
+        '    return path',
+        '',
+        '',
+        'def adopt_default(profile_id: str) -> None:',
+        '    source = data_dir() / "profiles" / "default"',
+        '    target = data_dir() / "profiles" / profile_id',
+        '    if source.exists() and not target.exists() and profile_id != "default":',
+        '        source.rename(target)',
+        '',
+        '',
+        'def sub(name: str) -> Path:',
+        '    path = data_dir() / name',
+        '    path.mkdir(parents=True, exist_ok=True)',
+        '    return path',
+        '',
+        '',
+        'def profile_sub(name: str) -> Path:',
+        '    path = profile_dir() / name',
+        '    path.mkdir(parents=True, exist_ok=True)',
+        '    return path',
+        '',
+        '',
+        'def count_instances(profile_id: str) -> int:',
+        '    base = data_dir() / "profiles" / profile_id / "instances"',
+        '    if not base.exists():',
+        '        return 0',
+        '    return sum(1 for child in base.iterdir() if (child / "instance.json").exists())',
+        '',
+        '',
+        'def minecraft_dir() -> Path:',
+        '    return sub("minecraft")',
+        '',
+        '',
+        'def instances_dir() -> Path:',
+        '    return profile_sub("instances")',
+        '',
+        '',
+        'def servers_dir() -> Path:',
+        '    return profile_sub("servers")',
+        '',
+        '',
+        'def cache_dir() -> Path:',
+        '    return sub("cache")',
+        '',
+        '',
+        'def logs_dir() -> Path:',
+        '    return sub("logs")',
+    ])),
+    'spark_launcher.core.secrets': (False, "\n".join([
+        'import sys',
+        'from typing import Optional',
+        '',
+        'from spark_launcher.core import paths',
+        'from spark_launcher.core.logs import get',
+        '',
+        'log = get("secrets")',
+        'SERVICE = "Spark Launcher"',
+        '_memory: dict = {}',
+        '',
+        '',
+        'def _keyring():',
+        '    try:',
+        '        import keyring',
+        '        from keyring.backends import fail',
+        '    except ImportError:',
+        '        return None',
+        '    backend = keyring.get_keyring()',
+        '    if isinstance(backend, fail.Keyring):',
+        '        return None',
+        '    return keyring',
+        '',
+        '',
+        'def _dpapi_path(name: str):',
+        '    return paths.data_dir() / "vault" / f"{name}.bin"',
+        '',
+        '',
+        'def _dpapi(data: bytes, protect: bool) -> bytes:',
+        '    import ctypes',
+        '    from ctypes import wintypes',
+        '',
+        '    class Blob(ctypes.Structure):',
+        '        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]',
+        '',
+        '    buffer = ctypes.create_string_buffer(data, len(data))',
+        '    blob_in = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))',
+        '    blob_out = Blob()',
+        '    func = ctypes.windll.crypt32.CryptProtectData if protect else ctypes.windll.crypt32.CryptUnprotectData',
+        '    ok = func(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out))',
+        '    if not ok:',
+        '        raise OSError("DPAPI call failed")',
+        '    try:',
+        '        return ctypes.string_at(blob_out.pbData, blob_out.cbData)',
+        '    finally:',
+        '        ctypes.windll.kernel32.LocalFree(blob_out.pbData)',
+        '',
+        '',
+        'def store(name: str, value: str) -> bool:',
+        '    kr = _keyring()',
+        '    if kr is not None:',
+        '        try:',
+        '            kr.set_password(SERVICE, name, value)',
+        '            return True',
+        '        except Exception:',
+        '            log.warning("keyring write failed for %s", name)',
+        '    if sys.platform == "win32":',
+        '        try:',
+        '            path = _dpapi_path(name)',
+        '            path.parent.mkdir(parents=True, exist_ok=True)',
+        '            path.write_bytes(_dpapi(value.encode("utf-8"), True))',
+        '            return True',
+        '        except OSError:',
+        '            log.warning("DPAPI write failed for %s", name)',
+        '    _memory[name] = value',
+        '    return False',
+        '',
+        '',
+        'def load(name: str) -> Optional[str]:',
+        '    if name in _memory:',
+        '        return _memory[name]',
+        '    kr = _keyring()',
+        '    if kr is not None:',
+        '        try:',
+        '            value = kr.get_password(SERVICE, name)',
+        '            if value:',
+        '                return value',
+        '        except Exception:',
+        '            log.warning("keyring read failed for %s", name)',
+        '    if sys.platform == "win32":',
+        '        path = _dpapi_path(name)',
+        '        if path.exists():',
+        '            try:',
+        '                return _dpapi(path.read_bytes(), False).decode("utf-8")',
+        '            except OSError:',
+        '                return None',
+        '    return None',
+        '',
+        '',
+        'def delete(name: str) -> None:',
+        '    _memory.pop(name, None)',
+        '    kr = _keyring()',
+        '    if kr is not None:',
+        '        try:',
+        '            kr.delete_password(SERVICE, name)',
+        '        except Exception:',
+        '            pass',
+        '    path = _dpapi_path(name)',
+        '    if path.exists():',
+        '        path.unlink()',
+    ])),
+    'spark_launcher.core.servers': (False, "\n".join([
+        'import queue',
+        'import re',
+        'import subprocess',
+        'import sys',
+        'import threading',
+        'import uuid',
+        'from dataclasses import asdict, dataclass, fields',
+        'from pathlib import Path',
+        'from typing import List, Optional',
+        '',
+        'from spark_launcher.core import java, jvm, net as http, paths, versions',
+        'from spark_launcher.core.errors import InstallError, LaunchError',
+        'from spark_launcher.core.jsonio import read_json, write_json',
+        'from spark_launcher.core.logs import get',
+        '',
+        'log = get("servers")',
+        'KINDS = ("vanilla", "paper", "purpur", "fabric")',
+        '_SAFE = re.compile(r"[^A-Za-z0-9._-]+")',
+        '',
+        '',
+        '@dataclass',
+        'class Server:',
+        '    id: str',
+        '    name: str',
+        '    kind: str',
+        '    mc_version: str',
+        '    ram_mb: int = 2048',
+        '    port: int = 25565',
+        '    eula: bool = False',
+        '    installed: bool = False',
+        '',
+        '    @property',
+        '    def root(self) -> Path:',
+        '        path = paths.servers_dir() / self.id',
+        '        path.mkdir(parents=True, exist_ok=True)',
+        '        return path',
+        '',
+        '    @property',
+        '    def jar(self) -> Path:',
+        '        return self.root / "server.jar"',
+        '',
+        '',
+        'def load_all() -> List[Server]:',
+        '    names = {f.name for f in fields(Server)}',
+        '    result = []',
+        '    for child in sorted(paths.servers_dir().iterdir()):',
+        '        raw = read_json(child / "server.json", None) if child.is_dir() else None',
+        '        if isinstance(raw, dict) and {"id", "name", "kind", "mc_version"} <= set(raw):',
+        '            try:',
+        '                result.append(Server(**{k: v for k, v in raw.items() if k in names}))',
+        '            except TypeError:',
+        '                continue',
+        '    return result',
+        '',
+        '',
+        'def save(server: Server) -> None:',
+        '    write_json(server.root / "server.json", asdict(server))',
+        '',
+        '',
+        'def create(name: str, kind: str, mc_version: str, ram_mb: int, port: int) -> Server:',
+        '    name = name.strip()',
+        '    if not name or kind not in KINDS:',
+        '        raise ValueError("Name and a supported server type are required")',
+        '    if not 1024 <= port <= 65535:',
+        '        raise ValueError("Port must be between 1024 and 65535")',
+        '    slug = _SAFE.sub("-", name).strip("-.").lower() or "server"',
+        '    ident = slug',
+        '    while (paths.servers_dir() / ident).exists():',
+        '        ident = f"{slug}-{uuid.uuid4().hex[:4]}"',
+        '    server = Server(ident, name, kind, mc_version, ram_mb, port)',
+        '    save(server)',
+        '    return server',
+        '',
+        '',
+        'def delete(server: Server) -> None:',
+        '    import shutil',
+        '',
+        '    root = server.root.resolve()',
+        '    if root.parent != paths.servers_dir().resolve():',
+        '        raise ValueError("Refusing to delete outside the servers folder")',
+        '    shutil.rmtree(root, ignore_errors=True)',
+        '',
+        '',
+        'def available_versions(kind: str) -> List[str]:',
+        '    if kind == "vanilla":',
+        '        return [v.id for v in versions.list_versions()]',
+        '    if kind in ("paper",):',
+        '        data = http.get_json("https://fill.papermc.io/v3/projects/paper")',
+        '        flat = []',
+        '        for group in data.get("versions", {}).values():',
+        '            flat.extend(group)',
+        '        return [v for v in flat if "-" not in v]',
+        '    if kind == "purpur":',
+        '        return list(reversed(http.get_json("https://api.purpurmc.org/v2/purpur")["versions"]))',
+        '    if kind == "fabric":',
+        '        return [v["version"] for v in http.get_json("https://meta.fabricmc.net/v2/versions/game") if v.get("stable")]',
+        '    return []',
+        '',
+        '',
+        'def _download_url(server: Server) -> tuple:',
+        '    v = server.mc_version',
+        '    if server.kind == "vanilla":',
+        '        meta = versions.version_meta(v)',
+        '        dl = meta["downloads"]["server"]',
+        '        return dl["url"], dl.get("sha1")',
+        '    if server.kind == "paper":',
+        '        builds = http.get_json(f"https://fill.papermc.io/v3/projects/paper/versions/{v}/builds")',
+        '        stable = [b for b in builds if b.get("channel") == "STABLE"] or builds',
+        '        if not stable:',
+        '            raise InstallError(f"No Paper build for {v}")',
+        '        item = stable[0]["downloads"]["server:default"]',
+        '        return item["url"], item.get("checksums", {}).get("sha256")',
+        '    if server.kind == "purpur":',
+        '        info = http.get_json(f"https://api.purpurmc.org/v2/purpur/{v}")',
+        '        build = info["builds"]["latest"]',
+        '        return f"https://api.purpurmc.org/v2/purpur/{v}/{build}/download", None',
+        '    if server.kind == "fabric":',
+        '        loader = http.get_json(f"https://meta.fabricmc.net/v2/versions/loader/{v}")[0]["loader"]["version"]',
+        '        installer = http.get_json("https://meta.fabricmc.net/v2/versions/installer")[0]["version"]',
+        '        return f"https://meta.fabricmc.net/v2/versions/loader/{v}/{loader}/{installer}/server/jar", None',
+        '    raise InstallError("Unsupported server type")',
+        '',
+        '',
+        'def install(server: Server, progress=None) -> Server:',
+        '    url, sha = _download_url(server)',
+        '    kwargs = {}',
+        '    if sha and len(sha) == 40:',
+        '        kwargs["sha1"] = sha',
+        '    if progress:',
+        '        kwargs["progress"] = lambda d, t: progress("Downloading server", d, t)',
+        '    http.download(url, server.jar, **kwargs)',
+        '    if sha and len(sha) == 64:',
+        '        import hashlib',
+        '',
+        '        if hashlib.sha256(server.jar.read_bytes()).hexdigest() != sha.lower():',
+        '            server.jar.unlink()',
+        '            raise InstallError("Server download failed its checksum")',
+        '    java.ensure_runtime(server.mc_version)',
+        '    server.installed = True',
+        '    save(server)',
+        '    return server',
+        '',
+        '',
+        'def write_properties(server: Server) -> None:',
+        '    path = server.root / "server.properties"',
+        '    lines = []',
+        '    seen = False',
+        '    if path.exists():',
+        '        for line in path.read_text(encoding="utf-8").splitlines():',
+        '            if line.startswith("server-port="):',
+        '                lines.append(f"server-port={server.port}")',
+        '                seen = True',
+        '            else:',
+        '                lines.append(line)',
+        '    if not seen:',
+        '        lines.append(f"server-port={server.port}")',
+        '    path.write_text("\\n".join(lines) + "\\n", encoding="utf-8")',
+        '',
+        '',
+        'class ServerProcess:',
+        '    def __init__(self, server: Server, settings_java: str, preset: str, custom: str):',
+        '        if not server.eula:',
+        '            raise LaunchError("Accept the Minecraft EULA before starting a server")',
+        '        if not server.jar.exists():',
+        '            raise LaunchError("Server files are not installed")',
+        '        exe = java.resolve("", settings_java, server.mc_version)',
+        '        (server.root / "eula.txt").write_text("eula=true\\n", encoding="utf-8")',
+        '        write_properties(server)',
+        '        args = [exe] + jvm.build(server.ram_mb, preset, custom) + ["-jar", "server.jar", "nogui"]',
+        '        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0',
+        '        try:',
+        '            self.proc = subprocess.Popen(',
+        '                args, cwd=str(server.root), stdin=subprocess.PIPE, stdout=subprocess.PIPE,',
+        '                stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1, creationflags=flags,',
+        '            )',
+        '        except OSError as exc:',
+        '            raise LaunchError(f"Could not start Java: {exc}") from exc',
+        '        self.lines: "queue.Queue[str]" = queue.Queue()',
+        '        threading.Thread(target=self._pump, daemon=True).start()',
+        '',
+        '    def _pump(self) -> None:',
+        '        if self.proc.stdout is not None:',
+        '            for line in self.proc.stdout:',
+        '                self.lines.put(line.rstrip("\\r\\n"))',
+        '        self.lines.put("[spark-launcher] server stopped")',
+        '',
+        '    def send(self, command: str) -> None:',
+        '        if self.running and self.proc.stdin is not None:',
+        '            try:',
+        '                self.proc.stdin.write(command.strip() + "\\n")',
+        '                self.proc.stdin.flush()',
+        '            except OSError:',
+        '                pass',
+        '',
+        '    def stop(self) -> None:',
+        '        self.send("stop")',
+        '',
+        '    def kill(self) -> None:',
+        '        if self.running:',
+        '            self.proc.kill()',
+        '',
+        '    @property',
+        '    def running(self) -> bool:',
+        '        return self.proc.poll() is None',
+    ])),
+    'spark_launcher.core.settings': (False, "\n".join([
+        'from dataclasses import asdict, dataclass, fields',
+        '',
+        'from spark_launcher.core import paths',
+        'from spark_launcher.core.jsonio import read_json, write_json',
+        '',
+        'JVM_PRESETS = ("balanced", "performance", "low_memory", "custom")',
+        '',
+        '',
+        '@dataclass',
+        'class Settings:',
+        '    default_ram_mb: int = 4096',
+        '    java_path: str = ""',
+        '    jvm_preset: str = "balanced"',
+        '    custom_jvm_args: str = ""',
+        '    close_on_launch: bool = False',
+        '    demo_mode: bool = False',
+        '    last_instance: str = ""',
+        '    theme_preset: str = "midnight"',
+        '    accent: str = ""',
+        '    scene: str = "forest"',
+        '    custom_background: str = ""',
+        '    instance_art: bool = True',
+        '',
+        '',
+        'def _file():',
+        '    return paths.profile_dir() / "settings.json"',
+        '',
+        '',
+        'def load() -> Settings:',
+        '    raw = read_json(_file(), {})',
+        '    if not isinstance(raw, dict):',
+        '        raw = {}',
+        '    names = {f.name for f in fields(Settings)}',
+        '    clean = {k: v for k, v in raw.items() if k in names}',
+        '    settings = Settings()',
+        '    for key, value in clean.items():',
+        '        if type(value) is type(getattr(settings, key)):',
+        '            setattr(settings, key, value)',
+        '    if settings.jvm_preset not in JVM_PRESETS:',
+        '        settings.jvm_preset = "balanced"',
+        '    settings.default_ram_mb = max(1024, min(settings.default_ram_mb, 65536))',
+        '    return settings',
+        '',
+        '',
+        'def save(settings: Settings) -> None:',
+        '    write_json(_file(), asdict(settings))',
+        '',
+        '',
+        '@dataclass',
+        'class AppState:',
+        '    selected_account: str = ""',
+        '    ms_client_id: str = ""',
+        '    window_width: int = 1280',
+        '    window_height: int = 800',
+        '    language: str = "en"',
+        '',
+        '',
+        'def load_app() -> AppState:',
+        '    raw = read_json(paths.data_dir() / "app.json", {})',
+        '    state = AppState()',
+        '    if isinstance(raw, dict):',
+        '        for key, value in raw.items():',
+        '            if hasattr(state, key) and type(value) is type(getattr(state, key)):',
+        '                setattr(state, key, value)',
+        '    return state',
+        '',
+        '',
+        'def save_app(state: AppState) -> None:',
+        '    write_json(paths.data_dir() / "app.json", asdict(state))',
+    ])),
+    'spark_launcher.core.skins': (False, "\n".join([
+        'import base64',
+        'import json',
+        'from pathlib import Path',
+        'from typing import Optional',
+        '',
+        'import requests',
+        '',
+        'from spark_launcher.core import net, paths',
+        'from spark_launcher.core.errors import AuthError, NetworkError',
+        '',
+        'PROFILE_URL = "https://sessionserver.mojang.com/session/minecraft/profile/{}"',
+        'SKIN_API = "https://api.minecraftservices.com/minecraft/profile/skins"',
+        '',
+        '',
+        'def cache_path(uuid: str) -> Path:',
+        '    folder = paths.cache_dir() / "skins"',
+        '    folder.mkdir(parents=True, exist_ok=True)',
+        '    return folder / f"{uuid.replace(\'-\', \'\')}.png"',
+        '',
+        '',
+        'def fetch(uuid: str, force: bool = False) -> Optional[Path]:',
+        '    target = cache_path(uuid)',
+        '    if target.exists() and not force:',
+        '        return target',
+        '    try:',
+        '        data = net.get_json(PROFILE_URL.format(uuid.replace("-", "")))',
+        '        for prop in data.get("properties", []):',
+        '            if prop.get("name") == "textures":',
+        '                textures = json.loads(base64.b64decode(prop["value"]))',
+        '                url = textures.get("textures", {}).get("SKIN", {}).get("url")',
+        '                if url:',
+        '                    net.download(url, target)',
+        '                    return target',
+        '    except (NetworkError, ValueError, KeyError):',
+        '        return None',
+        '    return None',
+        '',
+        '',
+        'def upload(access_token: str, png_path: str, variant: str = "classic") -> None:',
+        '    if variant not in ("classic", "slim"):',
+        '        raise AuthError("Unknown skin model")',
+        '    path = Path(png_path)',
+        '    if path.suffix.lower() != ".png" or path.stat().st_size > 24 * 1024:',
+        '        raise AuthError("Skins must be PNG files under 24 KB")',
+        '    try:',
+        '        with open(path, "rb") as handle:',
+        '            response = net.session().post(',
+        '                SKIN_API,',
+        '                headers={"Authorization": f"Bearer {access_token}"},',
+        '                data={"variant": variant},',
+        '                files={"file": (path.name, handle, "image/png")},',
+        '                timeout=30,',
+        '            )',
+        '    except requests.RequestException as exc:',
+        '        raise NetworkError("Could not reach Minecraft services") from exc',
+        '    if response.status_code != 200:',
+        '        raise AuthError("Minecraft services rejected the skin")',
+    ])),
+    'spark_launcher.core.sysinfo': (False, "\n".join([
+        'import psutil',
+        '',
+        '',
+        'def total_ram_mb() -> int:',
+        '    return int(psutil.virtual_memory().total / (1024 * 1024))',
+        '',
+        '',
+        'def available_ram_mb() -> int:',
+        '    return int(psutil.virtual_memory().available / (1024 * 1024))',
+        '',
+        '',
+        'def recommended_ram_mb() -> int:',
+        '    total = total_ram_mb()',
+        '    available = available_ram_mb()',
+        '    if total <= 3072:',
+        '        base = 1024',
+        '    elif total <= 4096:',
+        '        base = 2048',
+        '    elif total <= 8192:',
+        '        base = 3072',
+        '    elif total <= 16384:',
+        '        base = 4096',
+        '    else:',
+        '        base = 6144',
+        '    budget = max(1024, (available - 512) // 256 * 256)',
+        '    return max(1024, min(base, budget, max_allocatable_ram_mb()))',
+        '',
+        '',
+        'def max_allocatable_ram_mb() -> int:',
+        '    return max(1024, int(total_ram_mb() * 0.75) // 256 * 256)',
+    ])),
+    'spark_launcher.core.versions': (False, "\n".join([
+        'from dataclasses import dataclass',
+        'from typing import List, Optional',
+        '',
+        'from spark_launcher.core import net as http',
+        '',
+        'MANIFEST_URL = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json"',
+        'LOADERS = ("vanilla", "fabric", "forge", "neoforge", "quilt")',
+        'LOADER_LABELS = {"vanilla": "Vanilla", "fabric": "Fabric", "forge": "Forge", "neoforge": "NeoForge", "quilt": "Quilt"}',
+        '',
+        '',
+        '@dataclass(frozen=True)',
+        'class McVersion:',
+        '    id: str',
+        '    kind: str',
+        '    released: str',
+        '',
+        '',
+        'def fetch_manifest() -> dict:',
+        '    return http.get_json(MANIFEST_URL)',
+        '',
+        '',
+        'def list_versions(include_snapshots: bool = False) -> List[McVersion]:',
+        '    data = fetch_manifest()',
+        '    result = []',
+        '    for entry in data["versions"]:',
+        '        kind = entry.get("type", "")',
+        '        if kind == "release" or (include_snapshots and kind == "snapshot"):',
+        '            result.append(McVersion(entry["id"], kind, entry.get("releaseTime", "")))',
+        '    return result',
+        '',
+        '',
+        'def version_entry(version_id: str) -> Optional[dict]:',
+        '    for entry in fetch_manifest()["versions"]:',
+        '        if entry["id"] == version_id:',
+        '            return entry',
+        '    return None',
+        '',
+        '',
+        'def version_meta(version_id: str) -> dict:',
+        '    entry = version_entry(version_id)',
+        '    if entry is None:',
+        '        raise KeyError(version_id)',
+        '    return http.get_json(entry["url"])',
+        '',
+        '',
+        'def java_component(version_id: str) -> str:',
+        '    meta = version_meta(version_id)',
+        '    return meta.get("javaVersion", {}).get("component", "jre-legacy")',
+        '',
+        '',
+        'def loader_game_versions(loader: str) -> List[str]:',
+        '    from minecraft_launcher_lib import mod_loader',
+        '',
+        '    return list(mod_loader.get_mod_loader(loader).get_minecraft_versions(True))',
+        '',
+        '',
+        'def loader_versions(loader: str, mc_version: str) -> List[str]:',
+        '    from minecraft_launcher_lib import mod_loader',
+        '',
+        '    return list(mod_loader.get_mod_loader(loader).get_loader_versions(mc_version, False))',
+    ])),
+    'spark_launcher.core.worlds': (False, "\n".join([
+        'import gzip',
+        'import os',
+        'import re',
+        'import shutil',
+        'import struct',
+        'import time',
+        'import zipfile',
+        'from dataclasses import dataclass',
+        'from pathlib import Path',
+        'from typing import Any, Dict, List, Optional',
+        '',
+        'from spark_launcher.core import instances, paths',
+        '',
+        'MODE_LABELS = ("Survival", "Creative", "Adventure", "Spectator")',
+        'DIFFICULTY_LABELS = ("Peaceful", "Easy", "Normal", "Hard")',
+        '',
+        '_BAD_CHARS = re.compile(r\'[<>:"/\\\\|?*\\x00-\\x1f]\')',
+        '',
+        '',
+        'class NbtError(ValueError):',
+        '    pass',
+        '',
+        '',
+        'class Byte(int):',
+        '    pass',
+        '',
+        '',
+        'class Short(int):',
+        '    pass',
+        '',
+        '',
+        'class Long(int):',
+        '    pass',
+        '',
+        '',
+        'class Float(float):',
+        '    pass',
+        '',
+        '',
+        'class IntArray(list):',
+        '    pass',
+        '',
+        '',
+        'class LongArray(list):',
+        '    pass',
+        '',
+        '',
+        'class ListTag(list):',
+        '    def __init__(self, kind: int = 10, items=()):',
+        '        super().__init__(items)',
+        '        self.kind = kind',
+        '',
+        '',
+        'class _Reader:',
+        '    def __init__(self, data: bytes):',
+        '        self.data = data',
+        '        self.pos = 0',
+        '',
+        '    def take(self, count: int) -> bytes:',
+        '        end = self.pos + count',
+        '        if count < 0 or end > len(self.data):',
+        '            raise NbtError("The world data ends early")',
+        '        chunk = self.data[self.pos:end]',
+        '        self.pos = end',
+        '        return chunk',
+        '',
+        '    def u1(self) -> int:',
+        '        return self.take(1)[0]',
+        '',
+        '    def i1(self) -> int:',
+        '        return struct.unpack(">b", self.take(1))[0]',
+        '',
+        '    def i2(self) -> int:',
+        '        return struct.unpack(">h", self.take(2))[0]',
+        '',
+        '    def i4(self) -> int:',
+        '        return struct.unpack(">i", self.take(4))[0]',
+        '',
+        '    def i8(self) -> int:',
+        '        return struct.unpack(">q", self.take(8))[0]',
+        '',
+        '    def f4(self) -> float:',
+        '        return struct.unpack(">f", self.take(4))[0]',
+        '',
+        '    def f8(self) -> float:',
+        '        return struct.unpack(">d", self.take(8))[0]',
+        '',
+        '    def text(self) -> str:',
+        '        return self.take(struct.unpack(">H", self.take(2))[0]).decode("utf-8", "replace")',
+        '',
+        '',
+        'def _read_payload(reader: _Reader, tag: int) -> Any:',
+        '    if tag == 1:',
+        '        return Byte(reader.i1())',
+        '    if tag == 2:',
+        '        return Short(reader.i2())',
+        '    if tag == 3:',
+        '        return reader.i4()',
+        '    if tag == 4:',
+        '        return Long(reader.i8())',
+        '    if tag == 5:',
+        '        return Float(reader.f4())',
+        '    if tag == 6:',
+        '        return reader.f8()',
+        '    if tag == 7:',
+        '        return reader.take(reader.i4())',
+        '    if tag == 8:',
+        '        return reader.text()',
+        '    if tag == 9:',
+        '        kind = reader.u1()',
+        '        count = reader.i4()',
+        '        if count < 0:',
+        '            raise NbtError("A world list has a bad length")',
+        '        if kind == 0:',
+        '            return ListTag(0, [])',
+        '        return ListTag(kind, [_read_payload(reader, kind) for _ in range(count)])',
+        '    if tag == 10:',
+        '        out: Dict[str, Any] = {}',
+        '        while True:',
+        '            child = reader.u1()',
+        '            if child == 0:',
+        '                return out',
+        '            name = reader.text()',
+        '            out[name] = _read_payload(reader, child)',
+        '    if tag == 11:',
+        '        count = reader.i4()',
+        '        if count < 0:',
+        '            raise NbtError("A world array has a bad length")',
+        '        return IntArray(struct.unpack(">%di" % count, reader.take(4 * count)))',
+        '    if tag == 12:',
+        '        count = reader.i4()',
+        '        if count < 0:',
+        '            raise NbtError("A world array has a bad length")',
+        '        return LongArray(Long(v) for v in struct.unpack(">%dq" % count, reader.take(8 * count)))',
+        '    raise NbtError("Unknown world tag %d" % tag)',
+        '',
+        '',
+        'def parse(data: bytes) -> Dict[str, Any]:',
+        '    if data[:2] == b"\\x1f\\x8b":',
+        '        data = gzip.decompress(data)',
+        '    reader = _Reader(data)',
+        '    if reader.u1() != 10:',
+        '        raise NbtError("level.dat does not start with a compound")',
+        '    reader.text()',
+        '    return _read_payload(reader, 10)',
+        '',
+        '',
+        'def read_level(path: Path) -> Dict[str, Any]:',
+        '    raw = Path(path).read_bytes()',
+        '    if raw[:2] == b"\\x1f\\x8b":',
+        '        try:',
+        '            raw = gzip.decompress(raw)',
+        '        except OSError as exc:',
+        '            raise NbtError(str(exc)) from exc',
+        '    return parse(raw)',
+        '',
+        '',
+        'def _tag_of(value: Any) -> int:',
+        '    if isinstance(value, bool):',
+        '        return 1',
+        '    if isinstance(value, Byte):',
+        '        return 1',
+        '    if isinstance(value, Short):',
+        '        return 2',
+        '    if isinstance(value, IntArray):',
+        '        return 11',
+        '    if isinstance(value, LongArray):',
+        '        return 12',
+        '    if isinstance(value, Long):',
+        '        return 4',
+        '    if isinstance(value, int):',
+        '        return 3',
+        '    if isinstance(value, Float):',
+        '        return 5',
+        '    if isinstance(value, float):',
+        '        return 6',
+        '    if isinstance(value, str):',
+        '        return 8',
+        '    if isinstance(value, (bytes, bytearray)):',
+        '        return 7',
+        '    if isinstance(value, ListTag):',
+        '        return 9',
+        '    if isinstance(value, list):',
+        '        return 9',
+        '    if isinstance(value, dict):',
+        '        return 10',
+        '    raise NbtError("Cannot store %s in level.dat" % type(value).__name__)',
+        '',
+        '',
+        'def _write_text(out: List[bytes], value: str) -> None:',
+        '    data = str(value).encode("utf-8")',
+        '    out.append(struct.pack(">H", len(data)))',
+        '    out.append(data)',
+        '',
+        '',
+        'def _write_payload(out: List[bytes], value: Any, tag: int) -> None:',
+        '    if tag == 1:',
+        '        out.append(struct.pack(">b", int(value)))',
+        '    elif tag == 2:',
+        '        out.append(struct.pack(">h", int(value)))',
+        '    elif tag == 3:',
+        '        out.append(struct.pack(">i", int(value)))',
+        '    elif tag == 4:',
+        '        out.append(struct.pack(">q", int(value)))',
+        '    elif tag == 5:',
+        '        out.append(struct.pack(">f", float(value)))',
+        '    elif tag == 6:',
+        '        out.append(struct.pack(">d", float(value)))',
+        '    elif tag == 7:',
+        '        data = bytes(value)',
+        '        out.append(struct.pack(">i", len(data)))',
+        '        out.append(data)',
+        '    elif tag == 8:',
+        '        _write_text(out, value)',
+        '    elif tag == 9:',
+        '        items = list(value)',
+        '        kind = value.kind if isinstance(value, ListTag) else (_tag_of(items[0]) if items else 0)',
+        '        if items and kind == 0:',
+        '            kind = _tag_of(items[0])',
+        '        out.append(struct.pack(">b", kind))',
+        '        out.append(struct.pack(">i", len(items)))',
+        '        for item in items:',
+        '            _write_payload(out, item, kind)',
+        '    elif tag == 10:',
+        '        for key, child in value.items():',
+        '            child_tag = _tag_of(child)',
+        '            out.append(struct.pack(">b", child_tag))',
+        '            _write_text(out, key)',
+        '            _write_payload(out, child, child_tag)',
+        '        out.append(b"\\x00")',
+        '    elif tag == 11:',
+        '        numbers = [int(v) for v in value]',
+        '        out.append(struct.pack(">i", len(numbers)))',
+        '        if numbers:',
+        '            out.append(struct.pack(">%di" % len(numbers), *numbers))',
+        '    elif tag == 12:',
+        '        numbers = [int(v) for v in value]',
+        '        out.append(struct.pack(">i", len(numbers)))',
+        '        if numbers:',
+        '            out.append(struct.pack(">%dq" % len(numbers), *numbers))',
+        '    else:',
+        '        raise NbtError("Cannot write world tag %d" % tag)',
+        '',
+        '',
+        'def dump(payload: Dict[str, Any], name: str = "") -> bytes:',
+        '    out: List[bytes] = [struct.pack(">b", 10)]',
+        '    _write_text(out, name)',
+        '    _write_payload(out, payload, 10)',
+        '    return gzip.compress(b"".join(out), 6)',
+        '',
+        '',
+        'def world_data(root: Dict[str, Any]) -> Dict[str, Any]:',
+        '    inner = root.get("Data")',
+        '    if isinstance(inner, dict):',
+        '        return inner',
+        '    return root',
+        '',
+        '',
+        'def _number(value: Any) -> Optional[int]:',
+        '    if isinstance(value, bool):',
+        '        return 1 if value else 0',
+        '    if isinstance(value, (int, float)):',
+        '        return int(value)',
+        '    if isinstance(value, str):',
+        '        text = value.strip().lower()',
+        '        if text in ("true", "yes"):',
+        '            return 1',
+        '        if text in ("false", "no"):',
+        '            return 0',
+        '        if text.isdigit():',
+        '            return int(text)',
+        '    return None',
+        '',
+        '',
+        'def _flag(value: Any) -> Optional[bool]:',
+        '    number = _number(value)',
+        '    return None if number is None else bool(number)',
+        '',
+        '',
+        'def _set_number(data: Dict[str, Any], key: str, value: int, default: Any) -> None:',
+        '    current = data.get(key)',
+        '    if isinstance(current, Byte):',
+        '        data[key] = Byte(value)',
+        '    elif isinstance(current, Short):',
+        '        data[key] = Short(value)',
+        '    elif isinstance(current, Long):',
+        '        data[key] = Long(value)',
+        '    elif isinstance(current, int) and not isinstance(current, bool):',
+        '        data[key] = int(value)',
+        '    elif isinstance(current, str):',
+        '        data[key] = str(value)',
+        '    else:',
+        '        data[key] = default(value)',
+        '',
+        '',
+        '@dataclass',
+        'class World:',
+        '    folder: str',
+        '    path: Path',
+        '    name: str = ""',
+        '    mode: Optional[int] = None',
+        '    difficulty: Optional[int] = None',
+        '    hardcore: bool = False',
+        '    cheats: Optional[bool] = None',
+        '    version: str = ""',
+        '    last_played: float = 0.0',
+        '    size: int = 0',
+        '    icon: Optional[Path] = None',
+        '    error: str = ""',
+        '',
+        '    @property',
+        '    def readable(self) -> bool:',
+        '        return not self.error',
+        '',
+        '',
+        'def saves_dir(instance: instances.Instance) -> Path:',
+        '    return instance.game_dir / "saves"',
+        '',
+        '',
+        'def read_world(path: Path) -> World:',
+        '    path = Path(path)',
+        '    world = World(folder=path.name, path=path, name=path.name)',
+        '    icon = path / "icon.png"',
+        '    if icon.is_file():',
+        '        world.icon = icon',
+        '    level = path / "level.dat"',
+        '    try:',
+        '        data = world_data(read_level(level))',
+        '    except (OSError, NbtError, struct.error) as exc:',
+        '        world.error = str(exc) or "unreadable"',
+        '        try:',
+        '            world.last_played = level.stat().st_mtime',
+        '        except OSError:',
+        '            world.last_played = 0.0',
+        '        return world',
+        '    world.name = str(data.get("LevelName") or path.name).strip() or path.name',
+        '    world.mode = _number(data.get("GameType"))',
+        '    world.difficulty = _number(data.get("Difficulty"))',
+        '    world.hardcore = bool(_flag(data.get("hardcore")) or False)',
+        '    world.cheats = _flag(data.get("allowCommands"))',
+        '    version = data.get("Version")',
+        '    if isinstance(version, dict):',
+        '        world.version = str(version.get("Name") or "")',
+        '    if not world.version:',
+        '        world.version = str(data.get("version") or "")',
+        '    played = _number(data.get("LastPlayed"))',
+        '    if played:',
+        '        world.last_played = played / 1000.0',
+        '    else:',
+        '        try:',
+        '            world.last_played = level.stat().st_mtime',
+        '        except OSError:',
+        '            world.last_played = 0.0',
+        '    return world',
+        '',
+        '',
+        'def list_worlds(instance: instances.Instance) -> List[World]:',
+        '    base = saves_dir(instance)',
+        '    if not base.is_dir():',
+        '        return []',
+        '    items = []',
+        '    try:',
+        '        children = sorted(base.iterdir())',
+        '    except OSError:',
+        '        return []',
+        '    for child in children:',
+        '        if not child.is_dir() or child.name.startswith("."):',
+        '            continue',
+        '        items.append(read_world(child))',
+        '    items.sort(key=lambda w: w.last_played, reverse=True)',
+        '    return items',
+        '',
+        '',
+        'def count(instance: instances.Instance) -> int:',
+        '    base = saves_dir(instance)',
+        '    if not base.is_dir():',
+        '        return 0',
+        '    try:',
+        '        return sum(1 for child in base.iterdir() if child.is_dir() and not child.name.startswith("."))',
+        '    except OSError:',
+        '        return 0',
+        '',
+        '',
+        'def folder_size(path: Path) -> int:',
+        '    total = 0',
+        '    for root, _dirs, files in os.walk(path):',
+        '        for name in files:',
+        '            try:',
+        '                total += os.path.getsize(os.path.join(root, name))',
+        '            except OSError:',
+        '                continue',
+        '    return total',
+        '',
+        '',
+        'def _unique_folder(base: Path, name: str) -> str:',
+        '    candidate = name',
+        '    counter = 2',
+        '    while (base / candidate).exists():',
+        '        candidate = "%s (%d)" % (name, counter)',
+        '        counter += 1',
+        '    return candidate',
+        '',
+        '',
+        'def folder_name(name: str) -> str:',
+        '    clean = _BAD_CHARS.sub("", str(name)).strip().strip(".")',
+        '    return clean[:64] or "world"',
+        '',
+        '',
+        'def _write_level(path: Path, data: Dict[str, Any]) -> None:',
+        '    payload = dump(data)',
+        '    temp = path.with_name(path.name + ".spark")',
+        '    temp.write_bytes(payload)',
+        '    os.replace(temp, path)',
+        '',
+        '',
+        'def rename(path: Path, new_name: str) -> Path:',
+        '    path = Path(path)',
+        '    name = str(new_name).strip()',
+        '    if not name:',
+        '        raise ValueError("Name cannot be empty")',
+        '    if len(name) > 64:',
+        '        raise ValueError("Keep the name under 64 characters")',
+        '    level = path / "level.dat"',
+        '    root = read_level(level)',
+        '    world_data(root)["LevelName"] = name',
+        '    _write_level(level, root)',
+        '    wanted = folder_name(name)',
+        '    target = path',
+        '    if wanted != path.name:',
+        '        candidate = _unique_folder(path.parent, wanted)',
+        '        target = path.parent / candidate',
+        '        path.rename(target)',
+        '    return target',
+        '',
+        '',
+        'def edit(path: Path, name: Optional[str] = None, mode: Optional[int] = None, difficulty: Optional[int] = None,',
+        '         cheats: Optional[bool] = None, hardcore: Optional[bool] = None) -> World:',
+        '    path = Path(path)',
+        '    level = path / "level.dat"',
+        '    root = read_level(level)',
+        '    data = world_data(root)',
+        '    if name is not None and str(name).strip():',
+        '        data["LevelName"] = str(name).strip()',
+        '    if mode is not None:',
+        '        _set_number(data, "GameType", int(mode), int)',
+        '    if difficulty is not None:',
+        '        _set_number(data, "Difficulty", int(difficulty), Byte)',
+        '    if cheats is not None:',
+        '        _set_number(data, "allowCommands", 1 if cheats else 0, Byte)',
+        '    if hardcore is not None:',
+        '        _set_number(data, "hardcore", 1 if hardcore else 0, Byte)',
+        '    _write_level(level, root)',
+        '    return read_world(path)',
+        '',
+        '',
+        'def trash_dir(instance: instances.Instance) -> Path:',
+        '    return paths.profile_sub("trash") / "worlds" / instance.id',
+        '',
+        '',
+        'def delete(instance: instances.Instance, path: Path) -> Path:',
+        '    path = Path(path)',
+        '    if not path.is_dir():',
+        '        raise FileNotFoundError(str(path))',
+        '    target = trash_dir(instance) / ("%s-%s" % (folder_name(path.name), time.strftime("%Y%m%d-%H%M%S")))',
+        '    counter = 2',
+        '    while target.exists():',
+        '        target = trash_dir(instance) / ("%s-%s-%d" % (folder_name(path.name), time.strftime("%Y%m%d-%H%M%S"), counter))',
+        '        counter += 1',
+        '    target.parent.mkdir(parents=True, exist_ok=True)',
+        '    shutil.move(str(path), str(target))',
+        '    return target',
+        '',
+        '',
+        'def backups_dir(instance: instances.Instance) -> Path:',
+        '    path = instance.root / "backups"',
+        '    path.mkdir(parents=True, exist_ok=True)',
+        '    return path',
+        '',
+        '',
+        'def backup(instance: instances.Instance, path: Path, progress=None) -> Path:',
+        '    path = Path(path)',
+        '    files = []',
+        '    for root, _dirs, names in os.walk(path):',
+        '        for name in names:',
+        '            files.append(Path(root) / name)',
+        '    total = len(files)',
+        '    target = backups_dir(instance) / ("%s-%s.zip" % (folder_name(path.name), time.strftime("%Y%m%d-%H%M%S")))',
+        '    counter = 2',
+        '    while target.exists():',
+        '        target = backups_dir(instance) / ("%s-%s-%d.zip" % (folder_name(path.name), time.strftime("%Y%m%d-%H%M%S"), counter))',
+        '        counter += 1',
+        '    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:',
+        '        for index, item in enumerate(files, 1):',
+        '            archive.write(item, str(item.relative_to(path.parent)))',
+        '            if progress and total and index % 25 == 0:',
+        '                progress("Backing up world", index, total)',
+        '    if progress:',
+        '        progress("Backing up world", total, total)',
+        '    return target',
+        '',
+        '',
+        'def duplicate(instance: instances.Instance, path: Path) -> Path:',
+        '    path = Path(path)',
+        '    source = read_world(path)',
+        '    base_name = source.name if source.readable else path.name',
+        '    label = "%s copy" % base_name',
+        '    folder = _unique_folder(path.parent, folder_name(label))',
+        '    target = path.parent / folder',
+        '    shutil.copytree(path, target)',
+        '    try:',
+        '        level = target / "level.dat"',
+        '        root = read_level(level)',
+        '        world_data(root)["LevelName"] = label',
+        '        _write_level(level, root)',
+        '    except (OSError, NbtError, struct.error):',
+        '        pass',
+        '    return target',
+        '',
+        '',
+        'def human_bytes(size: int) -> str:',
+        '    value = float(size)',
+        '    for unit in ("B", "KB", "MB", "GB"):',
+        '        if value < 1024 or unit == "GB":',
+        '            if unit == "B":',
+        '                return "%d B" % int(value)',
+        '            return ("%.1f %s" % (value, unit)).replace(".0 ", " ")',
+        '        value /= 1024.0',
+        '    return "%d B" % size',
+    ])),
+    'spark_launcher.ui': (True, "\n".join([
+    ])),
+    'spark_launcher.ui.app': (False, "\n".join([
+        'import sys',
+        '',
+        'from PySide6.QtCore import Qt',
+        'from PySide6.QtGui import QFont',
+        'from PySide6.QtWidgets import QApplication',
+        '',
+        'from spark_launcher import APP_NAME',
+        'from spark_launcher.core import i18n, logs',
+        'from spark_launcher.ui import theme, translate',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.window import MainWindow',
+        '',
+        '',
+        'def build_app():',
+        '    translate.install()',
+        '    logs.setup()',
+        '    app = QApplication.instance() or QApplication(sys.argv)',
+        '    app.setApplicationName(APP_NAME)',
+        '    app.setStyleSheet(theme.qss())',
+        '    if i18n.is_rtl():',
+        '        app.setLayoutDirection(Qt.RightToLeft)',
+        '    font = QFont()',
+        '    font.setPointSize(10)',
+        '    app.setFont(font)',
+        '    return app',
+        '',
+        '',
+        'def main() -> int:',
+        '    ctx = Context()',
+        '    app = build_app()',
+        '    window = MainWindow(ctx)',
+        '    window.showFullScreen()',
+        '    return app.exec()',
+    ])),
+    'spark_launcher.ui.console': (False, "\n".join([
+        'import time',
+        '',
+        'from PySide6.QtCore import QTimer, Qt',
+        'from PySide6.QtGui import QGuiApplication, QTextCursor',
+        'from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget',
+        '',
+        'from spark_launcher import APP_NAME, __version__',
+        'from spark_launcher.core.i18n import tr',
+        'from spark_launcher.ui import icons, theme',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.widgets import button, label',
+        '',
+        'UP_MARKERS = ("Setting user:", "Backend library: LWJGL", "OpenAL initialized", "Reloading ResourceManager", "Created: 1024x512",',
+        '              "Narrator library", "Sound engine started", "Loading Minecraft")',
+        '',
+        '',
+        'class ConsoleWindow(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.instance_id = ""',
+        '        self.running = False',
+        '        self.game_up = False',
+        '        self.status_text = ""',
+        '        self.status_bucket = -1',
+        '        self.started = 0.0',
+        '        self.setWindowTitle(f"{APP_NAME} Console")',
+        '        self.resize(940, 580)',
+        '        root = QVBoxLayout(self)',
+        '        root.setContentsMargins(0, 0, 0, 0)',
+        '        root.setSpacing(0)',
+        '        header = QFrame()',
+        '        header.setObjectName("consoleHeader")',
+        '        head = QHBoxLayout(header)',
+        '        head.setContentsMargins(22, 14, 22, 14)',
+        '        head.setSpacing(12)',
+        '        logo = QLabel()',
+        '        logo.setPixmap(icons.pixmap("grass", 30))',
+        '        head.addWidget(logo)',
+        '        titles = QVBoxLayout()',
+        '        titles.setSpacing(0)',
+        '        self.title = label(f"{APP_NAME} {__version__}", "h2")',
+        '        self.subtitle = label("", "muted")',
+        '        titles.addWidget(self.title)',
+        '        titles.addWidget(self.subtitle)',
+        '        head.addLayout(titles, 1)',
+        '        self.state = label("", "tag")',
+        '        head.addWidget(self.state)',
+        '        root.addWidget(header)',
+        '        self.view = QPlainTextEdit()',
+        '        self.view.setReadOnly(True)',
+        '        self.view.setMaximumBlockCount(6000)',
+        '        self.view.setLineWrapMode(QPlainTextEdit.WidgetWidth)',
+        '        root.addWidget(self.view, 1)',
+        '        footer = QFrame()',
+        '        footer.setObjectName("consoleFooter")',
+        '        foot = QHBoxLayout(footer)',
+        '        foot.setContentsMargins(22, 12, 22, 12)',
+        '        foot.setSpacing(10)',
+        '        self.cancel = button("Cancel", "danger")',
+        '        self.cancel.clicked.connect(self.on_cancel)',
+        '        self.copy = button("Copy log")',
+        '        self.copy.clicked.connect(self.on_copy)',
+        '        self.mini = button("Minimize")',
+        '        self.mini.clicked.connect(self.showMinimized)',
+        '        self.close_btn = button("Close", "primary")',
+        '        self.close_btn.clicked.connect(self.hide)',
+        '        foot.addWidget(self.cancel)',
+        '        foot.addWidget(self.copy)',
+        '        foot.addStretch(1)',
+        '        foot.addWidget(self.mini)',
+        '        foot.addWidget(self.close_btn)',
+        '        root.addWidget(footer)',
+        '        self.minimize_timer = QTimer(self)',
+        '        self.minimize_timer.setSingleShot(True)',
+        '        self.minimize_timer.timeout.connect(self.showMinimized)',
+        '        self.close_timer = QTimer(self)',
+        '        self.close_timer.setSingleShot(True)',
+        '        self.close_timer.timeout.connect(self.hide)',
+        '        ctx.console_begin.connect(self.begin)',
+        '        ctx.console_line.connect(self.add_line)',
+        '        ctx.console_exit.connect(self.finish)',
+        '        ctx.console_fail.connect(self.fail)',
+        '        ctx.status.connect(self.on_status)',
+        '        self.restyle()',
+        '',
+        '    def restyle(self) -> None:',
+        '        self.setStyleSheet(',
+        '            f"ConsoleWindow {{ background: {theme.BG}; }}"',
+        '            f"QFrame#consoleHeader {{ background: {theme.SURFACE}; border-bottom: 1px solid {theme.BORDER}; }}"',
+        '            f"QFrame#consoleFooter {{ background: {theme.SURFACE}; border-top: 1px solid {theme.BORDER}; }}"',
+        '            f"QPlainTextEdit {{ background: #05070B; color: #D5DBE8; border: none; padding: 12px 16px; "',
+        '            f"font-family: Consolas, \'Cascadia Mono\', \'DejaVu Sans Mono\', monospace; font-size: 12px; "',
+        '            f"selection-background-color: {theme.ACCENT}; }}"',
+        '        )',
+        '',
+        '    def stamp(self) -> str:',
+        '        return time.strftime("%H:%M:%S")',
+        '',
+        '    def write(self, text: str) -> None:',
+        '        self.view.appendPlainText(text)',
+        '        self.view.moveCursor(QTextCursor.End)',
+        '        self.view.horizontalScrollBar().setValue(0)',
+        '',
+        '    def begin(self, instance_id: str, name: str) -> None:',
+        '        self.restyle()',
+        '        self.instance_id = instance_id',
+        '        self.running = True',
+        '        self.game_up = False',
+        '        self.status_text = ""',
+        '        self.status_bucket = -1',
+        '        self.started = time.time()',
+        '        self.minimize_timer.stop()',
+        '        self.close_timer.stop()',
+        '        self.view.clear()',
+        '        self.subtitle.setText(name)',
+        '        self.state.setText("STARTING")',
+        '        self.cancel.setText(tr("Cancel"))',
+        '        self.cancel.setEnabled(True)',
+        '        self.write(f"[{self.stamp()}] {APP_NAME} {__version__}")',
+        '        self.write(f"[{self.stamp()}] Launching {name}")',
+        '        self.showNormal()',
+        '        self.raise_()',
+        '        self.activateWindow()',
+        '',
+        '    def add_line(self, text: str) -> None:',
+        '        if not self.running:',
+        '            return',
+        '        self.write(f"[{self.stamp()}] {text}" if text.startswith("Spark:") else text)',
+        '        if not self.game_up and any(m in text for m in UP_MARKERS) and not text.startswith("$"):',
+        '            self.game_up = True',
+        '            self.state.setText("GAME RUNNING")',
+        '            self.cancel.setText(tr("Stop game"))',
+        '            self.write(f"[{self.stamp()}] Spark: game window is opening, minimizing this console")',
+        '            self.minimize_timer.start(3500)',
+        '',
+        '    def on_status(self, text: str, done: int, total: int) -> None:',
+        '        if not self.running or not text:',
+        '            return',
+        '        if text != self.status_text:',
+        '            self.status_text = text',
+        '            self.status_bucket = -1',
+        '            self.write(f"[{self.stamp()}] {text}")',
+        '        if total > 0:',
+        '            bucket = done * 10 // total',
+        '            if bucket != self.status_bucket:',
+        '                self.status_bucket = bucket',
+        '                self.write(f"    {done}/{total}  ({done * 100 // total}%)")',
+        '',
+        '    def finish(self, code: int) -> None:',
+        '        if not self.running:',
+        '            return',
+        '        self.running = False',
+        '        self.minimize_timer.stop()',
+        '        seconds = int(time.time() - self.started)',
+        '        self.write(f"[{self.stamp()}] Game exited with code {code} after {seconds}s")',
+        '        stopped = self.instance_id in self.ctx.user_stopped',
+        '        code = 0 if stopped else code',
+        '        self.state.setText("STOPPED" if stopped else "CLOSED" if code == 0 else "CRASHED")',
+        '        self.cancel.setEnabled(False)',
+        '        if code == 0:',
+        '            self.write(f"[{self.stamp()}] Closing console")',
+        '            self.close_timer.start(1200)',
+        '        else:',
+        '            self.showNormal()',
+        '            self.raise_()',
+        '            self.activateWindow()',
+        '',
+        '    def fail(self, text: str) -> None:',
+        '        self.running = False',
+        '        self.minimize_timer.stop()',
+        '        self.write(f"[{self.stamp()}] ERROR: {text}")',
+        '        self.state.setText("FAILED")',
+        '        self.cancel.setEnabled(False)',
+        '        self.showNormal()',
+        '        self.raise_()',
+        '        self.activateWindow()',
+        '',
+        '    def on_cancel(self) -> None:',
+        '        if not self.running:',
+        '            return',
+        '        self.write(f"[{self.stamp()}] Cancel requested")',
+        '        self.state.setText("CANCELLING")',
+        '        self.ctx.cancel_launch(self.instance_id)',
+        '',
+        '    def on_copy(self) -> None:',
+        '        QGuiApplication.clipboard().setText(self.view.toPlainText())',
+        '        self.ctx.message("Log copied", "ok")',
+        '',
+        '    def closeEvent(self, event) -> None:',
+        '        event.ignore()',
+        '        self.hide()',
+    ])),
+    'spark_launcher.ui.context': (False, "\n".join([
+        'from typing import Dict, List, Optional',
+        '',
+        'from PySide6.QtCore import QObject, Signal',
+        '',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.core import accounts, i18n, installer, instances, launcher, paths, settings as settings_mod',
+        'from spark_launcher.core.errors import SparkError',
+        'from spark_launcher.ui import theme, workers',
+        '',
+        '',
+        'class Context(QObject):',
+        '    instances_changed = Signal()',
+        '    accounts_changed = Signal()',
+        '    status = Signal(str, int, int)',
+        '    toast = Signal(str, str)',
+        '    game_started = Signal(str)',
+        '    game_stopped = Signal(str, int)',
+        '    navigate = Signal(str)',
+        '    console_begin = Signal(str, str)',
+        '    console_line = Signal(str)',
+        '    console_exit = Signal(int)',
+        '    console_fail = Signal(str)',
+        '    theme_changed = Signal()',
+        '    profile_changed = Signal()',
+        '',
+        '    def __init__(self) -> None:',
+        '        super().__init__()',
+        '        self.app = settings_mod.load_app()',
+        '        active = self.active_account()',
+        '        paths.set_profile(active.id if active else "default")',
+        '        self.settings = settings_mod.load()',
+        '        i18n.set_language(self.app.language)',
+        '        self.apply_theme(emit=False)',
+        '        self.games: Dict[str, launcher.GameProcess] = {}',
+        '        self.game_logs: Dict[str, List[str]] = {}',
+        '        self.busy: set = set()',
+        '        self.cancelled: set = set()',
+        '        self.user_stopped: set = set()',
+        '',
+        '    def save_settings(self) -> None:',
+        '        settings_mod.save(self.settings)',
+        '',
+        '    def save_app(self) -> None:',
+        '        settings_mod.save_app(self.app)',
+        '',
+        '    def set_language(self, code: str) -> None:',
+        '        from PySide6.QtCore import Qt',
+        '        from PySide6.QtWidgets import QApplication',
+        '',
+        '        i18n.set_language(code)',
+        '        self.app.language = i18n.current',
+        '        self.save_app()',
+        '        app = QApplication.instance()',
+        '        if app is not None:',
+        '            app.setLayoutDirection(Qt.RightToLeft if i18n.is_rtl() else Qt.LeftToRight)',
+        '        self.theme_changed.emit()',
+        '',
+        '    def apply_theme(self, emit: bool = True) -> None:',
+        '        from PySide6.QtWidgets import QApplication',
+        '        from spark_launcher.ui.widgets import Art',
+        '',
+        '        theme.apply(self.settings.theme_preset, self.settings.accent)',
+        '        Art.flat = not self.settings.instance_art',
+        '        app = QApplication.instance()',
+        '        if app is not None:',
+        '            app.setStyleSheet(theme.qss())',
+        '        if emit:',
+        '            self.theme_changed.emit()',
+        '',
+        '    def all_instances(self) -> List[instances.Instance]:',
+        '        return instances.load_all()',
+        '',
+        '    def all_accounts(self) -> List[accounts.Account]:',
+        '        return accounts.load_all()',
+        '',
+        '    def active_account(self) -> Optional[accounts.Account]:',
+        '        items = self.all_accounts()',
+        '        for item in items:',
+        '            if item.id == self.app.selected_account:',
+        '                return item',
+        '        return items[0] if items else None',
+        '',
+        '    def select_account(self, account_id: str) -> None:',
+        '        if self.games:',
+        '            self.message("Close the running game before switching accounts", "error")',
+        '            return',
+        '        self.app.selected_account = account_id',
+        '        self.save_app()',
+        '        paths.set_profile(account_id)',
+        '        self.settings = settings_mod.load()',
+        '        self.apply_theme(emit=False)',
+        '        self.accounts_changed.emit()',
+        '        self.profile_changed.emit()',
+        '',
+        '    def message(self, text: str, kind: str = "info") -> None:',
+        '        self.toast.emit(text, kind)',
+        '',
+        '    def report_error(self, exc: Exception) -> None:',
+        '        text = str(exc) if isinstance(exc, SparkError) or isinstance(exc, ValueError) else "Something went wrong. Details are in the log file."',
+        '        self.status.emit("", 0, 0)',
+        '        self.message(text, "error")',
+        '',
+        '    def progress(self, payload) -> None:',
+        '        status, done, total = payload',
+        '        self.status.emit(status, done, total)',
+        '',
+        '    def install(self, instance: instances.Instance, then=None) -> None:',
+        '        if instance.id in self.busy:',
+        '            return',
+        '        self.busy.add(instance.id)',
+        '        self.instances_changed.emit()',
+        '',
+        '        def finished(result):',
+        '            self.busy.discard(instance.id)',
+        '            self.status.emit("", 0, 0)',
+        '            self.instances_changed.emit()',
+        '            self.message(trf("{name} is ready", name=instance.name), "ok")',
+        '            if then:',
+        '                then()',
+        '',
+        '        def failed(exc):',
+        '            self.busy.discard(instance.id)',
+        '            self.instances_changed.emit()',
+        '            self.report_error(exc)',
+        '',
+        '        workers.run(installer.install_instance, instance, on_result=finished, on_error=failed, on_progress=self.progress)',
+        '',
+        '    def play(self, instance_id: str, server: str = "") -> None:',
+        '        instance = instances.get(instance_id)',
+        '        if instance is None or instance_id in self.busy or instance_id in self.games:',
+        '            return',
+        '        account = self.active_account()',
+        '        if account is None:',
+        '            self.message("Add an account first", "error")',
+        '            self.navigate.emit("accounts")',
+        '            return',
+        '        self.busy.add(instance_id)',
+        '        self.cancelled.discard(instance_id)',
+        '        self.user_stopped.discard(instance_id)',
+        '        self.instances_changed.emit()',
+        '        self.game_logs[instance_id] = []',
+        '        self.console_begin.emit(instance_id, instance.name)',
+        '        self.console_line.emit(f"Spark: {instance.name} ({instance.loader} {instance.mc_version})")',
+        '        self.console_line.emit(f"Spark: account {account.name} ({account.kind})")',
+        '        client = self.app.ms_client_id',
+        '        current = self.settings',
+        '',
+        '        def job(progress=None):',
+        '            inst = instance',
+        '            if not installer.is_installed(inst):',
+        '                self.console_line.emit("Spark: game files are missing, installing them first")',
+        '                inst = installer.install_instance(inst, progress)',
+        '            self.console_line.emit("Spark: checking the account session")',
+        '            session = accounts.session_for(account, client)',
+        '            self.console_line.emit("Spark: session ready")',
+        '',
+        '            def on_line(line: str) -> None:',
+        '                buffer = self.game_logs.setdefault(instance_id, [])',
+        '                buffer.append(line)',
+        '                self.console_line.emit(line)',
+        '                if len(buffer) > 4000:',
+        '                    del buffer[:1000]',
+        '',
+        '            def on_exit(code: int, seconds: int) -> None:',
+        '                self.games.pop(instance_id, None)',
+        '                stopped = instance_id in self.user_stopped',
+        '                self.console_exit.emit(code)',
+        '                self.game_stopped.emit(instance_id, 0 if stopped else code)',
+        '',
+        '            return launcher.launch(inst, session, current, on_line, on_exit, server)',
+        '',
+        '        def started(process):',
+        '            self.busy.discard(instance_id)',
+        '            if instance_id in self.cancelled:',
+        '                self.cancelled.discard(instance_id)',
+        '                process.stop()',
+        '                self.console_line.emit("Spark: launch cancelled")',
+        '                self.instances_changed.emit()',
+        '                return',
+        '            self.games[instance_id] = process',
+        '            self.status.emit("", 0, 0)',
+        '            self.game_started.emit(instance_id)',
+        '            self.instances_changed.emit()',
+        '            self.message(trf("Launching {name}", name=instance.name), "ok")',
+        '',
+        '        def failed(exc):',
+        '            self.busy.discard(instance_id)',
+        '            self.instances_changed.emit()',
+        '            self.console_fail.emit(str(exc))',
+        '            self.report_error(exc)',
+        '',
+        '        workers.run(job, on_result=started, on_error=failed, on_progress=self.progress)',
+        '',
+        '    def cancel_launch(self, instance_id: str) -> None:',
+        '        process = self.games.get(instance_id)',
+        '        if process is not None:',
+        '            self.user_stopped.add(instance_id)',
+        '            process.stop()',
+        '            return',
+        '        self.cancelled.add(instance_id)',
+        '',
+        '    def stop(self, instance_id: str) -> None:',
+        '        process = self.games.get(instance_id)',
+        '        if process is not None:',
+        '            self.user_stopped.add(instance_id)',
+        '            process.stop()',
+    ])),
+    'spark_launcher.ui.dialogs': (False, "\n".join([
+        'import os',
+        'import threading',
+        'import webbrowser',
+        'from typing import Optional',
+        '',
+        'from pathlib import Path',
+        '',
+        'from PySide6.QtCore import Qt, QTimer, Signal',
+        'from PySide6.QtGui import QGuiApplication',
+        'from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,',
+        '                               QSlider, QSpinBox, QVBoxLayout, QWidget)',
+        '',
+        'from spark_launcher.core import accounts, instances, servers, sysinfo, versions, worlds',
+        'from spark_launcher.core.errors import AuthNotConfigured',
+        'from spark_launcher.ui import theme, workers',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.core import importer',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.ui import translate',
+        'from spark_launcher.ui.widgets import Art, ClickableFrame, Segmented, button, label',
+        '',
+        '',
+        'class BaseDialog(QDialog):',
+        '    def __init__(self, parent: QWidget, title: str, width: int = 520):',
+        '        super().__init__(parent)',
+        '        self.setWindowTitle(tr(title))',
+        '        QTimer.singleShot(0, lambda: translate.apply(self))',
+        '        self.setModal(True)',
+        '        self.setMinimumWidth(width)',
+        '        self.root = QVBoxLayout(self)',
+        '        self.root.setContentsMargins(28, 26, 28, 24)',
+        '        self.root.setSpacing(14)',
+        '        self.root.addWidget(label(title, "h2"))',
+        '',
+        '    def footer(self, ok_text: str, ok_variant: str = "primary"):',
+        '        row = QHBoxLayout()',
+        '        row.addStretch(1)',
+        '        cancel = button("Cancel", "ghost")',
+        '        cancel.clicked.connect(self.reject)',
+        '        ok = button(ok_text, ok_variant)',
+        '        ok.clicked.connect(self.accept)',
+        '        row.addWidget(cancel)',
+        '        row.addWidget(ok)',
+        '        self.root.addSpacing(6)',
+        '        self.root.addLayout(row)',
+        '        return ok',
+        '',
+        '',
+        'LOADER_BLURBS = {',
+        '    "vanilla": "Pure Minecraft",',
+        '    "fabric": "Light and fast mods",',
+        '    "forge": "Classic big mods",',
+        '    "neoforge": "Modern Forge",',
+        '    "quilt": "Fabric-compatible",',
+        '}',
+        '',
+        '',
+        'class LoaderTile(ClickableFrame):',
+        '    def __init__(self, key: str):',
+        '        super().__init__()',
+        '        self.key = key',
+        '        self.setObjectName("card")',
+        '        self.setCursor(Qt.PointingHandCursor)',
+        '        self.setFixedSize(116, 88)',
+        '        col = QVBoxLayout(self)',
+        '        col.setContentsMargins(12, 10, 12, 10)',
+        '        col.setSpacing(2)',
+        '        col.addWidget(label(versions.LOADER_LABELS[key], "h3"))',
+        '        col.addWidget(label(LOADER_BLURBS[key], "muted", wrap=True))',
+        '        col.addStretch(1)',
+        '',
+        '    def set_active(self, active: bool) -> None:',
+        '        border = theme.ACCENT if active else theme.BORDER',
+        '        fill = theme.SURFACE_3 if active else theme.SURFACE',
+        '        self.setStyleSheet(f"QFrame#card {{ background: {fill}; border: 2px solid {border}; }}")',
+        '',
+        '',
+        'class LoaderPicker(QWidget):',
+        '    changed = Signal(str)',
+        '',
+        '    def __init__(self):',
+        '        super().__init__()',
+        '        row = QHBoxLayout(self)',
+        '        row.setContentsMargins(0, 0, 0, 0)',
+        '        row.setSpacing(10)',
+        '        self.tiles = {}',
+        '        self.value = "vanilla"',
+        '        for key in versions.LOADERS:',
+        '            tile = LoaderTile(key)',
+        '            tile.clicked.connect(self.make_handler(key))',
+        '            row.addWidget(tile)',
+        '            self.tiles[key] = tile',
+        '        row.addStretch(1)',
+        '        self.set_value("vanilla", force=True)',
+        '',
+        '    def make_handler(self, key: str):',
+        '        def handler() -> None:',
+        '            self.set_value(key)',
+        '',
+        '        return handler',
+        '',
+        '    def set_value(self, key: str, force: bool = False) -> None:',
+        '        if key == self.value and not force:',
+        '            return',
+        '        self.value = key',
+        '        for name, tile in self.tiles.items():',
+        '            tile.set_active(name == key)',
+        '        if not force:',
+        '            self.changed.emit(key)',
+        '',
+        '',
+        'class NewInstanceDialog(BaseDialog):',
+        '    TITLE = "New instance"',
+        '    mode = "download"',
+        '',
+        '    def __init__(self, parent: QWidget):',
+        '        super().__init__(parent, self.TITLE, 700)',
+        '        self.banner = Art("New instance", radius=14)',
+        '        self.banner.setFixedHeight(110)',
+        '        self.root.insertWidget(1, self.banner)',
+        '        self.name = QLineEdit()',
+        '        self.auto_name = ""',
+        '        self.custom_name = False',
+        '        self.name.setPlaceholderText("My survival world")',
+        '        self.name.textChanged.connect(self.on_name)',
+        '        self.loader = LoaderPicker()',
+        '        self.snapshots = QCheckBox("Include snapshots")',
+        '        self.version = QComboBox()',
+        '        self.loader_version = QComboBox()',
+        '        self.ram = QSlider(Qt.Horizontal)',
+        '        self.ram.setRange(1024 // 256, 4096 // 256)',
+        '        self.ram.setSingleStep(2)',
+        '        self.ram.setPageStep(4)',
+        '        self.ram.setValue(min(self.ram.maximum(), max(self.ram.minimum(), sysinfo.recommended_ram_mb() // 256)))',
+        '        self.ram_label = label("", "h3")',
+        '        self.ram_label.setMinimumWidth(70)',
+        '        self.ram.valueChanged.connect(self.on_ram)',
+        '        self.hint = label("", "muted", wrap=True)',
+        '        self.root.addWidget(label("Name", "muted"))',
+        '        self.root.addWidget(self.name)',
+        '        self.dl = QWidget()',
+        '        dl = QVBoxLayout(self.dl)',
+        '        dl.setContentsMargins(0, 0, 0, 0)',
+        '        dl.setSpacing(14)',
+        '        dl.addWidget(label("Game type", "muted"))',
+        '        dl.addWidget(self.loader)',
+        '        grid = QHBoxLayout()',
+        '        grid.setSpacing(14)',
+        '        left = QVBoxLayout()',
+        '        left.addWidget(label("Minecraft version", "muted"))',
+        '        left.addWidget(self.version)',
+        '        left.addWidget(self.snapshots)',
+        '        right = QVBoxLayout()',
+        '        right.addWidget(label("Loader build", "muted"))',
+        '        right.addWidget(self.loader_version)',
+        '        right.addStretch(1)',
+        '        grid.addLayout(left, 1)',
+        '        grid.addLayout(right, 1)',
+        '        dl.addLayout(grid)',
+        '        ram_row = QHBoxLayout()',
+        '        ram_row.addWidget(self.ram, 1)',
+        '        ram_row.addWidget(self.ram_label)',
+        '        dl.addWidget(label("Memory", "muted"))',
+        '        dl.addLayout(ram_row)',
+        '        self.root.addWidget(self.dl)',
+        '        self.root.addWidget(self.hint)',
+        '        self.ok = self.footer("Create and install")',
+        '        self.ok.setEnabled(False)',
+        '        self.loader.changed.connect(self.reload_versions)',
+        '        self.snapshots.toggled.connect(self.reload_versions)',
+        '        self.version.currentTextChanged.connect(self.reload_loader_versions)',
+        '        self.on_ram(self.ram.value())',
+        '        self.reload_versions()',
+        '',
+        '    def on_name(self, text: str) -> None:',
+        '        if text.strip() != self.auto_name:',
+        '            self.custom_name = True',
+        '        self.banner.set_seed(text.strip() or "New instance", (text.strip()[:1] or "+").upper())',
+        '',
+        '    def suggest_name(self) -> None:',
+        '        version = self.version.currentText().strip()',
+        '        if not version or self.custom_name:',
+        '            return',
+        '        loader = versions.LOADER_LABELS.get(self.loader.value, "Minecraft")',
+        '        text = version if self.loader.value == "vanilla" else f"{loader} {version}"',
+        '        self.auto_name = text',
+        '        self.name.setText(text)',
+        '',
+        '    def on_ram(self, value: int) -> None:',
+        '        mb = value * 256',
+        '        self.ram_label.setText(f"{mb / 1024:g} GB" if mb % 1024 == 0 else f"{mb} MB")',
+        '',
+        '    def reload_versions(self, *_args) -> None:',
+        '        loader = self.loader.value',
+        '        snapshots = self.snapshots.isChecked()',
+        '        self.ok.setEnabled(False)',
+        '        self.version.clear()',
+        '        self.loader_version.clear()',
+        '        self.hint.setText("Loading versions")',
+        '',
+        '        def fetch():',
+        '            if loader == "vanilla":',
+        '                return [v.id for v in versions.list_versions(snapshots)]',
+        '            supported = set(versions.loader_game_versions(loader))',
+        '            return [v.id for v in versions.list_versions(snapshots) if v.id in supported]',
+        '',
+        '        def done(items):',
+        '            if loader != self.loader.value:',
+        '                return',
+        '            self.version.blockSignals(True)',
+        '            self.version.clear()',
+        '            self.version.addItems(items)',
+        '            self.version.blockSignals(False)',
+        '            self.hint.setText("" if items else "No versions found")',
+        '            self.ok.setEnabled(bool(items) and self.mode == "download")',
+        '            self.suggest_name()',
+        '            self.reload_loader_versions()',
+        '',
+        '        def failed(exc):',
+        '            self.hint.setText("Could not load versions. Check your connection.")',
+        '',
+        '        workers.run(fetch, on_result=done, on_error=failed)',
+        '',
+        '    def reload_loader_versions(self, *_args) -> None:',
+        '        loader = self.loader.value',
+        '        self.loader_version.clear()',
+        '        if loader == "vanilla" or not self.version.currentText():',
+        '            self.loader_version.addItem("Not needed")',
+        '            self.loader_version.setEnabled(False)',
+        '            return',
+        '        self.loader_version.setEnabled(True)',
+        '        mc = self.version.currentText()',
+        '',
+        '        def done(items):',
+        '            if mc == self.version.currentText() and loader == self.loader.value:',
+        '                self.loader_version.clear()',
+        '                self.loader_version.addItem("Latest stable", "")',
+        '                for item in items[:30]:',
+        '                    self.loader_version.addItem(item, item)',
+        '                self.suggest_name()',
+        '',
+        '        workers.run(versions.loader_versions, loader, mc, on_result=done, on_error=lambda exc: None)',
+        '',
+        '    def result_values(self):',
+        '        return (self.name.text().strip(), self.version.currentText(), self.loader.value,',
+        '                self.loader_version.currentData() or "", self.ram.value() * 256)',
+        '',
+        '    def accept(self) -> None:',
+        '        if not self.name.text().strip():',
+        '            self.name.setFocus()',
+        '            self.hint.setText("Give the instance a name")',
+        '            return',
+        '        super().accept()',
+        '',
+        '',
+        'class AddGameDialog(NewInstanceDialog):',
+        '    TITLE = "Add a game"',
+        '    mode = "none"',
+        '',
+        '    def __init__(self, parent: QWidget):',
+        '        super().__init__(parent)',
+        '        self.items = []',
+        '        self.root_dir = None',
+        '        holder = QWidget()',
+        '        col = QVBoxLayout(holder)',
+        '        col.setContentsMargins(0, 0, 0, 0)',
+        '        col.setSpacing(8)',
+        '        col.addWidget(label("Choose a folder. If a Minecraft game is inside, you can add it. If not, you can download one into it.", "muted", wrap=True))',
+        '        col.addWidget(label("Game folder", "muted"))',
+        '        row = QHBoxLayout()',
+        '        self.path = QLineEdit()',
+        '        self.path.editingFinished.connect(self.scan)',
+        '        pick = button("Browse")',
+        '        pick.clicked.connect(self.browse)',
+        '        row.addWidget(self.path, 1)',
+        '        row.addWidget(pick)',
+        '        col.addLayout(row)',
+        '        self.status = label("", "muted", wrap=True)',
+        '        col.addWidget(self.status)',
+        '        self.found = QComboBox()',
+        '        self.found_label = label("Detected version", "muted")',
+        '        col.addWidget(self.found_label)',
+        '        col.addWidget(self.found)',
+        '        self.root.insertWidget(2, holder)',
+        '        self.found.hide()',
+        '        self.found_label.hide()',
+        '        self.dl.hide()',
+        '        self.ok.setText(tr("Add"))',
+        '        self.ok.setEnabled(False)',
+        '        self.hint.setText("")',
+        '',
+        '    def browse(self) -> None:',
+        '        start = str(Path.home())',
+        '        appdata = os.environ.get("APPDATA")',
+        '        if appdata and (Path(appdata) / ".minecraft").exists():',
+        '            start = str(Path(appdata) / ".minecraft")',
+        '        chosen = QFileDialog.getExistingDirectory(self, tr("Game folder"), self.path.text().strip() or start)',
+        '        if chosen:',
+        '            self.path.setText(chosen)',
+        '            self.scan()',
+        '',
+        '    def scan(self) -> None:',
+        '        text = os.path.expandvars(self.path.text().strip().strip(\'"\').strip())',
+        '        self.items = []',
+        '        self.root_dir = None',
+        '        self.found.clear()',
+        '        if not text:',
+        '            self.set_mode("none")',
+        '            return',
+        '        folder = Path(text)',
+        '        root = importer.find_root(folder) if folder.is_dir() else None',
+        '        found = importer.scan(root) if root else []',
+        '        if found:',
+        '            self.root_dir = root',
+        '            self.items = found',
+        '            for item in found:',
+        '                self.found.addItem(item.label)',
+        '            self.status.setText(tr("Game found") + f": {root}")',
+        '            if not self.custom_name:',
+        '                found_item = found[0]',
+        '                loader_name = versions.LOADER_LABELS.get(found_item.loader, "Minecraft")',
+        '                text = found_item.mc_version if found_item.loader == "vanilla" else f"{loader_name} {found_item.mc_version}"',
+        '                self.auto_name = text',
+        '                self.name.setText(text)',
+        '            self.set_mode("add")',
+        '        else:',
+        '            self.status.setText(tr("No game found in this folder. Pick a version below and download it here."))',
+        '            self.set_mode("download")',
+        '',
+        '    def set_mode(self, mode: str) -> None:',
+        '        self.mode = mode',
+        '        self.found.setVisible(mode == "add")',
+        '        self.found_label.setVisible(mode == "add")',
+        '        self.dl.setVisible(mode == "download")',
+        '        self.ok.setText(tr("Download") if mode == "download" else tr("Add"))',
+        '        if mode == "add":',
+        '            self.ok.setEnabled(bool(self.items))',
+        '        elif mode == "download":',
+        '            self.ok.setEnabled(self.version.count() > 0)',
+        '        else:',
+        '            self.ok.setEnabled(False)',
+        '        self.adjustSize()',
+        '',
+        '    def accept(self) -> None:',
+        '        if self.mode == "none":',
+        '            return',
+        '        super().accept()',
+        '',
+        '    def folder_text(self) -> str:',
+        '        return str(self.root_dir) if self.mode == "add" and self.root_dir else self.path.text().strip()',
+        '',
+        '    def picked(self):',
+        '        return self.items[self.found.currentIndex()]',
+        '',
+        '',
+        'class NewServerDialog(BaseDialog):',
+        '    def __init__(self, parent: QWidget):',
+        '        super().__init__(parent, "New server", 520)',
+        '        self.name = QLineEdit()',
+        '        self.name.setPlaceholderText("Friends server")',
+        '        self.kind = Segmented([("paper", "Paper"), ("vanilla", "Vanilla"), ("purpur", "Purpur"), ("fabric", "Fabric")])',
+        '        self.version = QComboBox()',
+        '        self.ram = QSpinBox()',
+        '        self.ram.setRange(1024, 4096)',
+        '        self.ram.setSingleStep(256)',
+        '        self.ram.setValue(2048)',
+        '        self.ram.setSuffix(" MB")',
+        '        self.port = QSpinBox()',
+        '        self.port.setRange(1024, 65535)',
+        '        self.port.setValue(25565)',
+        '        self.eula = QCheckBox("I accept the Minecraft EULA (aka.ms/MinecraftEULA)")',
+        '        self.hint = label("", "muted")',
+        '        form = QFormLayout()',
+        '        form.setSpacing(12)',
+        '        form.addRow("Name", self.name)',
+        '        form.addRow("Type", self.kind)',
+        '        form.addRow("Version", self.version)',
+        '        form.addRow("Memory", self.ram)',
+        '        form.addRow("Port", self.port)',
+        '        self.root.addLayout(form)',
+        '        self.root.addWidget(self.eula)',
+        '        self.root.addWidget(self.hint)',
+        '        self.ok = self.footer("Create")',
+        '        self.kind.changed.connect(self.reload)',
+        '        self.reload()',
+        '',
+        '    def reload(self, *_args) -> None:',
+        '        kind = self.kind.value',
+        '        self.version.clear()',
+        '        self.ok.setEnabled(False)',
+        '        self.hint.setText("Loading versions")',
+        '',
+        '        def done(items):',
+        '            if kind != self.kind.value:',
+        '                return',
+        '            self.version.addItems(items)',
+        '            self.hint.setText("")',
+        '            self.ok.setEnabled(bool(items))',
+        '',
+        '        workers.run(servers.available_versions, kind, on_result=done, on_error=lambda exc: self.hint.setText("Could not load versions"))',
+        '',
+        '    def accept(self) -> None:',
+        '        if not self.name.text().strip() or not self.eula.isChecked():',
+        '            self.hint.setText("Enter a name and accept the EULA to continue")',
+        '            return',
+        '        super().accept()',
+        '',
+        '',
+        'class MicrosoftLoginDialog(BaseDialog):',
+        '    def __init__(self, parent: QWidget, ctx: Context):',
+        '        super().__init__(parent, "Sign in with Microsoft", 520)',
+        '        self.ctx = ctx',
+        '        self.cancel_flag = threading.Event()',
+        '        self.code_label = label("", "h1")',
+        '        self.code_label.setAlignment(Qt.AlignCenter)',
+        '        self.code_label.setTextInteractionFlags(Qt.TextSelectableByMouse)',
+        '        self.info = label("Requesting a sign-in code", "muted", wrap=True)',
+        '        self.info.setAlignment(Qt.AlignCenter)',
+        '        self.root.addSpacing(6)',
+        '        self.root.addWidget(self.code_label)',
+        '        self.root.addWidget(self.info)',
+        '        row = QHBoxLayout()',
+        '        self.open_btn = button("Open Microsoft sign-in", "primary")',
+        '        self.copy_btn = button("Copy code")',
+        '        self.open_btn.setEnabled(False)',
+        '        self.copy_btn.setEnabled(False)',
+        '        row.addStretch(1)',
+        '        row.addWidget(self.open_btn)',
+        '        row.addWidget(self.copy_btn)',
+        '        row.addStretch(1)',
+        '        self.root.addLayout(row)',
+        '        close = button("Cancel", "ghost")',
+        '        close.clicked.connect(self.reject)',
+        '        self.root.addWidget(close, 0, Qt.AlignRight)',
+        '        self.uri = ""',
+        '        self.account: Optional[accounts.Account] = None',
+        '        self.open_btn.clicked.connect(lambda: webbrowser.open(self.uri))',
+        '        self.copy_btn.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.code_label.text()))',
+        '        QTimer.singleShot(50, self.begin)',
+        '',
+        '    def begin(self) -> None:',
+        '        client = self.ctx.app.ms_client_id',
+        '        workers.run(accounts.begin_device_login, client, on_result=self.got_code, on_error=self.failed)',
+        '',
+        '    def got_code(self, code) -> None:',
+        '        self.code_label.setText(code.user_code)',
+        '        self.uri = code.verification_uri',
+        '        self.info.setText(trf("Open {uri}, enter this code, and approve the sign-in. This window closes when it finishes.", uri=code.verification_uri))',
+        '        self.open_btn.setEnabled(True)',
+        '        self.copy_btn.setEnabled(True)',
+        '        webbrowser.open(self.uri)',
+        '        client = self.ctx.app.ms_client_id',
+        '        workers.run(accounts.finish_device_login, code, client, self.cancel_flag.is_set, on_result=self.finished, on_error=self.failed)',
+        '',
+        '    def finished(self, account) -> None:',
+        '        self.account = account',
+        '        self.accept()',
+        '',
+        '    def failed(self, exc: Exception) -> None:',
+        '        if self.cancel_flag.is_set():',
+        '            return',
+        '        self.code_label.setText("")',
+        '        self.open_btn.setEnabled(False)',
+        '        self.copy_btn.setEnabled(False)',
+        '        if isinstance(exc, AuthNotConfigured):',
+        '            self.info.setText(str(exc))',
+        '        else:',
+        '            self.info.setText(str(exc) if str(exc) else "Sign-in failed")',
+        '',
+        '    def done(self, result: int) -> None:',
+        '        self.cancel_flag.set()',
+        '        super().done(result)',
+        '',
+        '',
+        'class LocalProfileDialog(BaseDialog):',
+        '    def __init__(self, parent: QWidget):',
+        '        super().__init__(parent, "Local profile", 440)',
+        '        self.root.addWidget(label("A local profile plays without signing in. It cannot join servers that verify accounts.", "muted", wrap=True))',
+        '        self.name = QLineEdit()',
+        '        self.name.setPlaceholderText("Player name")',
+        '        self.name.setMaxLength(16)',
+        '        self.error = label("", "muted")',
+        '        self.root.addWidget(self.name)',
+        '        self.root.addWidget(self.error)',
+        '        self.footer("Add profile")',
+        '',
+        '    def accept(self) -> None:',
+        '        if not accounts.valid_name(self.name.text().strip()):',
+        '            self.error.setText("Use 3 to 16 letters, numbers or underscores")',
+        '            return',
+        '        super().accept()',
+        '',
+        '',
+        'class LogDialog(BaseDialog):',
+        '    def __init__(self, parent: QWidget, title: str, lines):',
+        '        super().__init__(parent, title, 760)',
+        '        view = QPlainTextEdit()',
+        '        view.setReadOnly(True)',
+        '        view.setMinimumHeight(380)',
+        '        view.setStyleSheet("font-family: Consolas, \'Cascadia Mono\', monospace; font-size: 12px;")',
+        '        view.setPlainText("\\n".join(lines))',
+        '        view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())',
+        '        self.root.addWidget(view)',
+        '        close = button("Close", "primary")',
+        '        close.clicked.connect(self.accept)',
+        '        self.root.addWidget(close, 0, Qt.AlignRight)',
+        '',
+        '',
+        'class WorldRenameDialog(BaseDialog):',
+        '    def __init__(self, parent: QWidget, world):',
+        '        super().__init__(parent, "Rename world", 460)',
+        '        self.world = world',
+        '        self.root.addWidget(label("Name", "muted"))',
+        '        self.name = QLineEdit(world.name)',
+        '        self.name.setMaxLength(64)',
+        '        self.name.selectAll()',
+        '        self.error = label("", "muted")',
+        '        self.root.addWidget(self.name)',
+        '        self.root.addWidget(self.error)',
+        '        self.root.addWidget(label("The world folder is renamed to match.", "muted", wrap=True))',
+        '        self.footer("Save")',
+        '',
+        '    def value(self) -> str:',
+        '        return self.name.text().strip()',
+        '',
+        '    def accept(self) -> None:',
+        '        if not self.value():',
+        '            self.error.setText("Name cannot be empty")',
+        '            return',
+        '        super().accept()',
+        '',
+        '',
+        'class WorldEditDialog(BaseDialog):',
+        '    def __init__(self, parent: QWidget, world):',
+        '        super().__init__(parent, "Edit world", 480)',
+        '        self.world = world',
+        '        self.root.addWidget(label("Name", "muted"))',
+        '        self.name = QLineEdit(world.name)',
+        '        self.name.setMaxLength(64)',
+        '        self.root.addWidget(self.name)',
+        '        self.mode = None',
+        '        if world.mode is not None and 0 <= world.mode < len(worlds.MODE_LABELS):',
+        '            self.root.addWidget(label("Game mode", "muted"))',
+        '            self.mode = QComboBox()',
+        '            for text in worlds.MODE_LABELS:',
+        '                self.mode.addItem(tr(text))',
+        '            self.mode.setCurrentIndex(world.mode)',
+        '            self.root.addWidget(self.mode)',
+        '        self.difficulty = None',
+        '        if world.difficulty is not None and 0 <= world.difficulty < len(worlds.DIFFICULTY_LABELS):',
+        '            self.root.addWidget(label("Difficulty", "muted"))',
+        '            self.difficulty = QComboBox()',
+        '            for text in worlds.DIFFICULTY_LABELS:',
+        '                self.difficulty.addItem(tr(text))',
+        '            self.difficulty.setCurrentIndex(world.difficulty)',
+        '            self.root.addWidget(self.difficulty)',
+        '        self.cheats = None',
+        '        if world.cheats is not None:',
+        '            self.cheats = QCheckBox("Allow cheats (commands)")',
+        '            self.cheats.setChecked(bool(world.cheats))',
+        '            self.root.addWidget(self.cheats)',
+        '        self.hardcore = QCheckBox("Hardcore mode")',
+        '        self.hardcore.setChecked(bool(world.hardcore))',
+        '        self.root.addWidget(self.hardcore)',
+        '        self.root.addWidget(label("The changes take effect the next time the world loads.", "muted", wrap=True))',
+        '        self.footer("Save")',
+        '',
+        '    def values(self):',
+        '        result = {"name": self.name.text().strip() or None, "hardcore": self.hardcore.isChecked()}',
+        '        if self.mode is not None:',
+        '            result["mode"] = self.mode.currentIndex()',
+        '        if self.difficulty is not None:',
+        '            result["difficulty"] = self.difficulty.currentIndex()',
+        '        if self.cheats is not None:',
+        '            result["cheats"] = self.cheats.isChecked()',
+        '        return result',
+        '',
+        '',
+        'class WorldDeleteDialog(BaseDialog):',
+        '    def __init__(self, parent: QWidget, world, trash):',
+        '        super().__init__(parent, "Delete this world?", 500)',
+        '        text = trf("{name} will be moved to the launcher\'s trash folder, not erased, so you can put it back.",',
+        '                   name=world.name)',
+        '        self.root.addWidget(label(text, "muted", wrap=True))',
+        '        self.root.addWidget(label("Trash folder", "muted"))',
+        '        path = label(str(trash), "muted", wrap=True)',
+        '        path.setTextInteractionFlags(Qt.TextSelectableByMouse)',
+        '        self.root.addWidget(path)',
+        '        self.footer("Move to trash", "danger")',
+    ])),
+    'spark_launcher.ui.icons': (False, "\n".join([
+        'from PySide6.QtCore import QRect, Qt',
+        'from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap',
+        '',
+        'GRIDS = {',
+        '    "grass": (',
+        '        ["....GGGG....", "..GGGGGGGG..", "GGGGgGGGGGGG", "GgGGGGGGgGGG", "DDGGDDGGDDDG", "DdDDDDdDDDDD", "DDDDDdDDDdDD", "DdDDDDDDDDDD", "DDDDdDDDDDdD", "DDdDDDDDdDDD", ".DDDDDdDDDD.", "...DDDDDD..."],',
+        '        {"G": "#5FB04B", "g": "#4A9A39", "D": "#8B5A2B", "d": "#6F4520"},',
+        '    ),',
+        '    "chest": (',
+        '        ["............", ".WWWWWWWWWW.", "WbbbbbbbbbbW", "WbBBBBBBBBbW", "WbBBBBBBBBbW", "WWWWWYYWWWWW", "WbBBBYYBBBbW", "WbBBBYYBBBbW", "WbBBBBBBBBbW", "WbbbbbbbbbbW", ".WWWWWWWWWW.", "............"],',
+        '        {"W": "#4A3015", "b": "#9C6B30", "B": "#B8803A", "Y": "#E8C547"},',
+        '    ),',
+        '    "diamond": (',
+        '        ["............", "...CCCCCC...", "..CwwCCccC..", ".CwwCCCCccC.", "CCCCCCCCCCcC", ".CCCCCCCCcC.", "..CCCCCCcC..", "...CCCCcC...", "....CCcC....", ".....CC.....", "............", "............"],',
+        '        {"C": "#3FD9D0", "c": "#1B9E9A", "w": "#C9FFFB"},',
+        '    ),',
+        '    "creeper": (',
+        '        ["GGGGGGGGGGGG", "GgGGGGGGGGgG", "GGKKGGGGKKGG", "GGKKGGGGKKGG", "GGGGGKKGGGGG", "GGGGKKKKGGGG", "GGGKKKKKKGGG", "GGGKKGGKKGGG", "GgGGGGGGGGgG", "GGGGGGGGGGGG", "GGGGgGGGGGGG", "GGGGGGGGgGGG"],',
+        '        {"G": "#5DBB4F", "g": "#47A03B", "K": "#0E1A0E"},',
+        '    ),',
+        '    "pickaxe": (',
+        '        ["....SSSSS...", "..SSsssssSS.", ".SSs....sSS.", ".Ss......wS.", "........Ww..", ".......Ww...", "......Ww....", ".....Ww.....", "....Ww......", "...Ww.......", "..Ww........", "............"],',
+        '        {"S": "#9BA3AB", "s": "#C9D1D9", "W": "#8B5A2B", "w": "#6F4520"},',
+        '    ),',
+        '    "sword": (',
+        '        ["..........SS", ".........SsS", "........SsS.", ".......SsS..", "......SsS...", ".K...SsS....", "..K.SsS.....", "...KsS......", "...KKB......", "..BKKK......", ".BB..K......", "BB..........", ],',
+        '        {"S": "#C9D1D9", "s": "#F2F5F7", "K": "#6F4520", "B": "#8B5A2B"},',
+        '    ),',
+        '    "heart": (',
+        '        ["............", ".RRR....RRR.", "RRwRR..RRRRR", "RRRRRRRRRRRR", "RRRRRRRRRRRR", "RRRRRRRRRRRR", ".RRRRRRRRRR.", "..RRRRRRRR..", "...RRRRRR...", "....RRRR....", ".....RR.....", "............"],',
+        '        {"R": "#E0393E", "w": "#FFB3B5"},',
+        '    ),',
+        '    "furnace": (',
+        '        ["SSSSSSSSSSSS", "SsssssssssS S".replace(" ", "S"), "SsSSSSSSSSsS", "SsSKKKKKKSsS", "SsSKKFFKKSsS", "SsSKFFFFKSsS", "SsSKKKKKKSsS", "SsSSSSSSSSsS", "SsSSSSSSSSsS", "SsSKKKKKKSsS", "SsssssssssSS", "SSSSSSSSSSSS"],',
+        '        {"S": "#7B7B7B", "s": "#9A9A9A", "K": "#1B1B1B", "F": "#F29B2C"},',
+        '    ),',
+        '}',
+        '',
+        'NAV_ICONS = {"home": "grass", "library": "chest", "discover": "diamond", "servers": "furnace", "settings": "pickaxe", "accounts": "creeper"}',
+        '_cache = {}',
+        '',
+        '',
+        'def pixmap(name: str, size: int = 24) -> QPixmap:',
+        '    key = (name, size)',
+        '    if key in _cache:',
+        '        return _cache[key]',
+        '    rows, palette = GRIDS[name]',
+        '    image = QImage(12, 12, QImage.Format_ARGB32)',
+        '    image.fill(Qt.transparent)',
+        '    for y, row in enumerate(rows):',
+        '        for x, ch in enumerate(row[:12]):',
+        '            if ch in palette:',
+        '                image.setPixelColor(x, y, QColor(palette[ch]))',
+        '    scaled = image.scaled(size, size, Qt.IgnoreAspectRatio, Qt.FastTransformation)',
+        '    result = QPixmap.fromImage(scaled)',
+        '    _cache[key] = result',
+        '    return result',
+        '',
+        '',
+        'def icon(name: str, size: int = 24) -> QIcon:',
+        '    return QIcon(pixmap(name, size))',
+    ])),
+    'spark_launcher.ui.pages': (True, "\n".join([
+    ])),
+    'spark_launcher.ui.pages.accounts': (False, "\n".join([
+        'from PySide6.QtCore import Qt',
+        'from PySide6.QtGui import QImage',
+        'from PySide6.QtWidgets import QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QVBoxLayout, QWidget',
+        '',
+        'from spark_launcher.core import accounts, paths, skins',
+        'from spark_launcher.core.errors import AuthError',
+        'from spark_launcher.core.i18n import tr',
+        'from spark_launcher.ui import icons, theme, workers',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.dialogs import MicrosoftLoginDialog',
+        'from spark_launcher.ui.pages.common import page_layout, scroll_page',
+        'from spark_launcher.ui.widgets import Avatar, button, human_time, label',
+        '',
+        '',
+        'class AccountRow(QFrame):',
+        '    def __init__(self, account: accounts.Account, active: bool, ctx: Context):',
+        '        super().__init__()',
+        '        self.setObjectName("card")',
+        '        if active:',
+        '            self.setStyleSheet(f"QFrame#card {{ border: 1px solid {theme.ACCENT}; }}")',
+        '        layout = QHBoxLayout(self)',
+        '        layout.setContentsMargins(16, 14, 16, 14)',
+        '        layout.setSpacing(14)',
+        '        avatar = Avatar(52)',
+        '        avatar.set_account(account)',
+        '        layout.addWidget(avatar)',
+        '        col = QVBoxLayout()',
+        '        col.setSpacing(2)',
+        '        col.addWidget(label(account.name, "h3"))',
+        '        kind = tr("Microsoft account") if account.kind == "microsoft" else tr("Offline account")',
+        '        count = paths.count_instances(account.id)',
+        '        col.addWidget(label(f"{kind}  ·  {tr(\'Instances\')}: {count}", "muted"))',
+        '        layout.addLayout(col, 1)',
+        '        if active:',
+        '            layout.addWidget(label("ACTIVE", "tag"))',
+        '        else:',
+        '            use = button("Use")',
+        '            use.clicked.connect(lambda: ctx.select_account(account.id))',
+        '            layout.addWidget(use)',
+        '        if account.kind == "microsoft":',
+        '            skin = button("Change skin")',
+        '            skin.clicked.connect(lambda: self.change_skin(ctx, account))',
+        '            layout.addWidget(skin)',
+        '        remove = button("Remove", "danger")',
+        '        remove.clicked.connect(lambda: self.remove(ctx, account))',
+        '        layout.addWidget(remove)',
+        '',
+        '    def change_skin(self, ctx: Context, account: accounts.Account) -> None:',
+        '        path, _ = QFileDialog.getOpenFileName(self, "Choose a skin (PNG)", "", "PNG skins (*.png)")',
+        '        if not path:',
+        '            return',
+        '        image = QImage(path)',
+        '        if image.isNull() or image.width() != 64 or image.height() not in (32, 64):',
+        '            ctx.message("A skin must be a 64x64 or 64x32 PNG", "error")',
+        '            return',
+        '        slim = QMessageBox.question(self, "Skin model", "Is this a slim (Alex-style, 3 pixel arms) skin?") == QMessageBox.Yes',
+        '        client = ctx.app.ms_client_id',
+        '',
+        '        def job():',
+        '            session = accounts.session_for(account, client)',
+        '            skins.upload(session.token, path, "slim" if slim else "classic")',
+        '            skins.fetch(account.id, force=True)',
+        '',
+        '        def done(result) -> None:',
+        '            ctx.message("Skin updated", "ok")',
+        '            ctx.accounts_changed.emit()',
+        '',
+        '        workers.run(job, on_result=done, on_error=ctx.report_error)',
+        '',
+        '    def remove(self, ctx: Context, account: accounts.Account) -> None:',
+        '        accounts.remove(account.id)',
+        '        if ctx.app.selected_account == account.id:',
+        '            ctx.app.selected_account = ""',
+        '            ctx.save_app()',
+        '            remaining = ctx.all_accounts()',
+        '            if remaining:',
+        '                ctx.select_account(remaining[0].id)',
+        '                return',
+        '            from spark_launcher.core import paths',
+        '',
+        '            paths.set_profile("default")',
+        '            from spark_launcher.core import settings as settings_mod',
+        '',
+        '            ctx.settings = settings_mod.load()',
+        '            ctx.apply_theme(emit=False)',
+        '            ctx.profile_changed.emit()',
+        '        ctx.accounts_changed.emit()',
+        '',
+        '',
+        'class OptionCard(QFrame):',
+        '    def __init__(self, icon_name: str, title: str, text: str):',
+        '        super().__init__()',
+        '        self.setObjectName("card")',
+        '        self.setAttribute(Qt.WA_StyledBackground, True)',
+        '        self.col = QVBoxLayout(self)',
+        '        self.col.setContentsMargins(22, 20, 22, 22)',
+        '        self.col.setSpacing(10)',
+        '        head = QHBoxLayout()',
+        '        pic = QLabel()',
+        '        pic.setPixmap(icons.pixmap(icon_name, 36))',
+        '        head.addWidget(pic)',
+        '        head.addWidget(label(title, "h2"))',
+        '        head.addStretch(1)',
+        '        self.col.addLayout(head)',
+        '        self.col.addWidget(label(text, "muted", wrap=True))',
+        '',
+        '',
+        'class ProfileCard(QFrame):',
+        '    def __init__(self, ctx: Context, account: accounts.Account):',
+        '        super().__init__()',
+        '        self.setObjectName("panel")',
+        '        self.setAttribute(Qt.WA_StyledBackground, True)',
+        '        row = QHBoxLayout(self)',
+        '        row.setContentsMargins(24, 20, 24, 20)',
+        '        row.setSpacing(20)',
+        '        avatar = Avatar(84)',
+        '        avatar.set_account(account)',
+        '        row.addWidget(avatar)',
+        '        col = QVBoxLayout()',
+        '        col.setSpacing(4)',
+        '        top = QHBoxLayout()',
+        '        top.addWidget(label(account.name, "h1"))',
+        '        top.addWidget(label("ACTIVE", "tag"))',
+        '        top.addStretch(1)',
+        '        col.addLayout(top)',
+        '        kind = "Microsoft account" if account.kind == "microsoft" else "Offline account  ·  plays without signing in"',
+        '        col.addWidget(label(kind, "muted"))',
+        '        mine = ctx.all_instances()',
+        '        seconds = sum(i.play_seconds for i in mine)',
+        '        stats = QHBoxLayout()',
+        '        stats.setSpacing(18)',
+        '        for icon_name, caption, value in (',
+        '            ("chest", "Instances", str(len(mine))),',
+        '            ("heart", "Total playtime", human_time(seconds) if seconds else "0"),',
+        '        ):',
+        '            pic = QLabel()',
+        '            pic.setPixmap(icons.pixmap(icon_name, 22))',
+        '            stats.addWidget(pic)',
+        '            stats.addWidget(label(f"{tr(caption)}: {value}", "muted"))',
+        '        stats.addStretch(1)',
+        '        col.addLayout(stats)',
+        '        row.addLayout(col, 1)',
+        '        last = ctx.settings.last_instance',
+        '        target = next((i for i in mine if i.id == last), mine[0] if mine else None)',
+        '        if target is not None:',
+        '            play = button("Play now", "play")',
+        '            play.clicked.connect(lambda: ctx.play(target.id))',
+        '            row.addWidget(play)',
+        '',
+        '',
+        'class AccountsPage(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        inner = QWidget()',
+        '        layout = page_layout(inner)',
+        '        layout.addWidget(label("Accounts", "h1"))',
+        '        self.profile_host = QVBoxLayout()',
+        '        layout.addLayout(self.profile_host)',
+        '        layout.addWidget(label("Add an account", "h2"))',
+        '        cards = QHBoxLayout()',
+        '        cards.setSpacing(16)',
+        '        offline = OptionCard("creeper", "Offline account", "Just type a name and play. No sign-in needed.")',
+        '        self.offline_name = QLineEdit()',
+        '        self.offline_name.setPlaceholderText("Player name")',
+        '        self.offline_name.setMaxLength(16)',
+        '        self.offline_name.returnPressed.connect(self.add_local)',
+        '        offline.col.addWidget(self.offline_name)',
+        '        self.offline_error = label("", "muted")',
+        '        offline.col.addWidget(self.offline_error)',
+        '        make = button("Create offline account")',
+        '        make.clicked.connect(self.add_local)',
+        '        offline.col.addWidget(make)',
+        '        offline.col.addStretch(1)',
+        '        microsoft = OptionCard("diamond", "Microsoft account", "Sign in with your own Microsoft account to join online servers and use your skin.")',
+        '        add = button("Sign in with Microsoft", "primary")',
+        '        add.clicked.connect(self.add_microsoft)',
+        '        microsoft.col.addStretch(1)',
+        '        microsoft.col.addWidget(add)',
+        '        cards.addWidget(microsoft, 1)',
+        '        cards.addWidget(offline, 1)',
+        '        layout.addLayout(cards)',
+        '        layout.addWidget(label("Accounts", "h2"))',
+        '        self.rows = QVBoxLayout()',
+        '        self.rows.setSpacing(12)',
+        '        layout.addLayout(self.rows)',
+        '        layout.addStretch(1)',
+        '        outer = QVBoxLayout(self)',
+        '        outer.setContentsMargins(0, 0, 0, 0)',
+        '        outer.addWidget(scroll_page(inner))',
+        '        ctx.accounts_changed.connect(self.refresh)',
+        '        ctx.instances_changed.connect(self.refresh)',
+        '        self.refresh()',
+        '',
+        '    def refresh(self) -> None:',
+        '        while self.profile_host.count():',
+        '            item = self.profile_host.takeAt(0)',
+        '            if item.widget():',
+        '                item.widget().deleteLater()',
+        '        while self.rows.count():',
+        '            item = self.rows.takeAt(0)',
+        '            if item.widget():',
+        '                item.widget().deleteLater()',
+        '        active = self.ctx.active_account()',
+        '        items = self.ctx.all_accounts()',
+        '        if active is not None:',
+        '            self.profile_host.addWidget(ProfileCard(self.ctx, active))',
+        '        if not items:',
+        '            self.rows.addWidget(label("No accounts yet. Sign in with Microsoft to play.", "muted"))',
+        '        for account in items:',
+        '            self.rows.addWidget(AccountRow(account, active is not None and account.id == active.id, self.ctx))',
+        '',
+        '    def add_microsoft(self) -> None:',
+        '        dialog = MicrosoftLoginDialog(self.window(), self.ctx)',
+        '        if dialog.exec() == QDialog.Accepted and dialog.account is not None:',
+        '            self.ctx.select_account(dialog.account.id)',
+        '            self.ctx.message(f"Signed in as {dialog.account.name}", "ok")',
+        '',
+        '    def add_local(self) -> None:',
+        '        name = self.offline_name.text().strip()',
+        '        if not accounts.valid_name(name):',
+        '            self.offline_error.setText(tr("Use 3 to 16 letters, numbers or underscores"))',
+        '            return',
+        '        self.offline_error.setText("")',
+        '        try:',
+        '            account = accounts.add_local(name)',
+        '        except AuthError as exc:',
+        '            self.ctx.message(str(exc), "error")',
+        '            return',
+        '        self.offline_name.clear()',
+        '        self.ctx.select_account(account.id)',
+    ])),
+    'spark_launcher.ui.pages.common': (False, "\n".join([
+        'import time',
+        'from typing import Optional',
+        '',
+        'from PySide6.QtCore import Qt, Signal',
+        'from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget',
+        '',
+        'from spark_launcher.core import instances, worlds',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.core.versions import LOADER_LABELS',
+        'from spark_launcher.ui import theme, voxel',
+        'from spark_launcher.ui.widgets import Art, ClickableFrame, button, human_time, label, repolish',
+        '',
+        '',
+        'def meta_line(instance: instances.Instance) -> str:',
+        '    return f"{LOADER_LABELS.get(instance.loader, instance.loader)}  ·  {instance.mc_version}"',
+        '',
+        '',
+        'def ago(timestamp: float) -> str:',
+        '    if not timestamp:',
+        '        return tr("Never played")',
+        '    delta = int(time.time() - timestamp)',
+        '    if delta < 120:',
+        '        return tr("Played just now")',
+        '    if delta < 3600:',
+        '        return trf("Played {n} min ago", n=delta // 60)',
+        '    if delta < 86400:',
+        '        return trf("Played {n} h ago", n=delta // 3600)',
+        '    return trf("Played {n} d ago", n=delta // 86400)',
+        '',
+        '',
+        'def scroll_page(inner: QWidget) -> QScrollArea:',
+        '    area = QScrollArea()',
+        '    area.setWidgetResizable(True)',
+        '    area.setFrameShape(QFrame.NoFrame)',
+        '    area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)',
+        '    area.setWidget(inner)',
+        '    return area',
+        '',
+        '',
+        'def page_layout(widget: QWidget, margin: int = 36) -> QVBoxLayout:',
+        '    layout = QVBoxLayout(widget)',
+        '    layout.setContentsMargins(margin, 30, margin, 30)',
+        '    layout.setSpacing(18)',
+        '    return layout',
+        '',
+        '',
+        'class InstanceCard(ClickableFrame):',
+        '    play_clicked = Signal(str)',
+        '    opened = Signal(str)',
+        '',
+        '    def __init__(self, instance: instances.Instance, state: str = "", selected: bool = False):',
+        '        super().__init__()',
+        '        self.instance = instance',
+        '        self.setObjectName("card")',
+        '        self.setFixedSize(248, 190)',
+        '        self.setCursor(Qt.PointingHandCursor)',
+        '        if selected:',
+        '            self.setStyleSheet(f"QFrame#card {{ border: 1px solid {theme.ACCENT}; }}")',
+        '        layout = QVBoxLayout(self)',
+        '        layout.setContentsMargins(10, 10, 10, 12)',
+        '        layout.setSpacing(8)',
+        '        art = Art(instance.name, radius=11)',
+        '        art.kind = voxel.LOADER_KIND.get(instance.loader, "")',
+        '        art.setFixedHeight(92)',
+        '        layout.addWidget(art)',
+        '        title = label(instance.name, "h3")',
+        '        title.setMaximumWidth(220)',
+        '        title.setText(title.fontMetrics().elidedText(instance.name, Qt.ElideRight, 220))',
+        '        layout.addWidget(title)',
+        '        meta = meta_line(instance)',
+        '        count = worlds.count(instance)',
+        '        if count:',
+        '            meta = "%s  ·  %s" % (meta, trf("{n} worlds", n=count))',
+        '        layout.addWidget(label(meta, "muted"))',
+        '        row = QHBoxLayout()',
+        '        row.setSpacing(8)',
+        '        status = label(state or ago(instance.last_played), "muted")',
+        '        row.addWidget(status, 1)',
+        '        play = button("Play" if not state else state, "primary")',
+        '        play.setEnabled(not state)',
+        '        play.setFixedHeight(30)',
+        '        play.setStyleSheet("padding: 0px 16px;")',
+        '        play.clicked.connect(self._play)',
+        '        row.addWidget(play)',
+        '        layout.addLayout(row)',
+        '        self.clicked.connect(self._open)',
+        '',
+        '    def _play(self) -> None:',
+        '        self.play_clicked.emit(self.instance.id)',
+        '',
+        '    def _open(self) -> None:',
+        '        self.opened.emit(self.instance.id)',
+    ])),
+    'spark_launcher.ui.pages.discover': (False, "\n".join([
+        'from typing import List, Optional',
+        '',
+        'from PySide6.QtCore import QTimer, Qt',
+        'from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget',
+        '',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.core import instances, modrinth',
+        'from spark_launcher.ui import theme, workers',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.pages.common import scroll_page',
+        'from spark_launcher.ui.widgets import RemoteIcon, Segmented, button, human_count, label',
+        '',
+        '',
+        'class ResultRow(QFrame):',
+        '    def __init__(self, hit: modrinth.Hit, on_install):',
+        '        super().__init__()',
+        '        self.setObjectName("card")',
+        '        layout = QHBoxLayout(self)',
+        '        layout.setContentsMargins(16, 14, 16, 14)',
+        '        layout.setSpacing(16)',
+        '        icon = RemoteIcon(60)',
+        '        icon.load(hit.icon_url)',
+        '        layout.addWidget(icon)',
+        '        col = QVBoxLayout()',
+        '        col.setSpacing(3)',
+        '        head = QHBoxLayout()',
+        '        head.setSpacing(10)',
+        '        head.addWidget(label(hit.title, "h3"))',
+        '        head.addWidget(label(trf("by {author}", author=hit.author), "muted"))',
+        '        head.addStretch(1)',
+        '        col.addLayout(head)',
+        '        description = label(hit.description, "muted", wrap=True)',
+        '        col.addWidget(description)',
+        '        tags = QHBoxLayout()',
+        '        tags.setSpacing(6)',
+        '        tags.addWidget(label(trf("{count} downloads", count=human_count(hit.downloads)), "tag"))',
+        '        for category in hit.categories[:3]:',
+        '            tags.addWidget(label(category, "tag"))',
+        '        tags.addStretch(1)',
+        '        col.addLayout(tags)',
+        '        layout.addLayout(col, 1)',
+        '        self.button = button("Install" if hit.kind != "modpack" else "Create instance", "primary")',
+        '        self.button.setFixedWidth(150)',
+        '        self.button.clicked.connect(lambda: on_install(hit, self.button))',
+        '        layout.addWidget(self.button, 0, Qt.AlignVCenter)',
+        '',
+        '',
+        'class DiscoverPage(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.generation = 0',
+        '        self.offset = 0',
+        '        self.hits: List[modrinth.Hit] = []',
+        '        root = QVBoxLayout(self)',
+        '        root.setContentsMargins(36, 30, 36, 30)',
+        '        root.setSpacing(14)',
+        '        root.addWidget(label("Discover", "h1"))',
+        '        root.addWidget(label("Mods, modpacks, resource packs and shaders from Modrinth.", "muted"))',
+        '        bar = QHBoxLayout()',
+        '        self.search = QLineEdit()',
+        '        self.search.setPlaceholderText("Search")',
+        '        self.search.textChanged.connect(self.schedule)',
+        '        self.sort = QComboBox()',
+        '        for key, text in (("relevance", "Relevance"), ("downloads", "Downloads"), ("follows", "Follows"), ("updated", "Updated")):',
+        '            self.sort.addItem(text, key)',
+        '        self.sort.currentIndexChanged.connect(self.reload)',
+        '        bar.addWidget(self.search, 1)',
+        '        bar.addWidget(self.sort)',
+        '        root.addLayout(bar)',
+        '        row = QHBoxLayout()',
+        '        self.kind = Segmented([("mod", "Mods"), ("modpack", "Modpacks"), ("resourcepack", "Resource packs"), ("shader", "Shaders")])',
+        '        self.kind.changed.connect(self.on_kind)',
+        '        row.addWidget(self.kind, 1)',
+        '        row.addWidget(label("Install to", "muted"))',
+        '        self.target = QComboBox()',
+        '        self.target.setMinimumWidth(240)',
+        '        self.target.currentIndexChanged.connect(self.reload)',
+        '        row.addWidget(self.target)',
+        '        root.addLayout(row)',
+        '        self.list_host = QWidget()',
+        '        self.list = QVBoxLayout(self.list_host)',
+        '        self.list.setContentsMargins(0, 0, 0, 0)',
+        '        self.list.setSpacing(10)',
+        '        self.list.setAlignment(Qt.AlignTop)',
+        '        root.addWidget(scroll_page(self.list_host), 1)',
+        '        self.more = button("Load more")',
+        '        self.more.clicked.connect(self.load_more)',
+        '        root.addWidget(self.more, 0, Qt.AlignHCenter)',
+        '        self.timer = QTimer(self)',
+        '        self.timer.setSingleShot(True)',
+        '        self.timer.setInterval(350)',
+        '        self.timer.timeout.connect(self.reload)',
+        '        ctx.instances_changed.connect(self.refresh_targets)',
+        '        self.pending_kind = ""',
+        '        self.refresh_targets()',
+        '',
+        '    def open_with(self, arg: str) -> None:',
+        '        instance_id, _, kind = arg.partition(":")',
+        '        self.refresh_targets()',
+        '        index = self.target.findData(instance_id)',
+        '        if index < 0 and instance_id:',
+        '            wanted = instances.get(instance_id)',
+        '            if wanted is not None:',
+        '                for position in range(self.target.count()):',
+        '                    if self.target.itemData(position) == wanted.id:',
+        '                        index = position',
+        '                        break',
+        '        if index >= 0:',
+        '            self.target.setCurrentIndex(index)',
+        '        if kind in ("mod", "resourcepack", "shader"):',
+        '            self.kind.set_value(kind)',
+        '        self.reload()',
+        '',
+        '    def refresh_targets(self) -> None:',
+        '        current = self.target.currentData()',
+        '        self.target.blockSignals(True)',
+        '        self.target.clear()',
+        '        for item in self.ctx.all_instances():',
+        '            self.target.addItem(f"{item.name}  ({item.mc_version})", item.id)',
+        '        index = self.target.findData(current)',
+        '        self.target.setCurrentIndex(max(0, index))',
+        '        self.target.blockSignals(False)',
+        '        self.target.setEnabled(self.target.count() > 0)',
+        '',
+        '    def on_kind(self, key: str) -> None:',
+        '        self.target.setEnabled(key != "modpack" and self.target.count() > 0)',
+        '        self.reload()',
+        '',
+        '    def schedule(self) -> None:',
+        '        self.timer.start()',
+        '',
+        '    def selected_instance(self) -> Optional[instances.Instance]:',
+        '        return instances.get(self.target.currentData()) if self.target.currentData() else None',
+        '',
+        '    def reload(self, *_args) -> None:',
+        '        self.offset = 0',
+        '        self.hits = []',
+        '        self.generation += 1',
+        '        self.clear()',
+        '        self.list.addWidget(label("Searching", "muted"))',
+        '        self.fetch(self.generation)',
+        '',
+        '    def fetch(self, generation: int) -> None:',
+        '        kind = self.kind.value',
+        '        instance = self.selected_instance() if kind != "modpack" else None',
+        '        version = instance.mc_version if instance else ""',
+        '        loader = instance.loader if instance and kind == "mod" else ""',
+        '        query = self.search.text().strip()',
+        '        sort = self.sort.currentData()',
+        '        offset = self.offset',
+        '',
+        '        def done(hits) -> None:',
+        '            if generation != self.generation:',
+        '                return',
+        '            if offset == 0:',
+        '                self.clear()',
+        '            for hit in hits:',
+        '                self.list.addWidget(ResultRow(hit, self.install))',
+        '            if offset == 0 and not hits:',
+        '                self.list.addWidget(label("No results", "muted"))',
+        '            self.more.setVisible(len(hits) >= 20)',
+        '',
+        '        def failed(exc) -> None:',
+        '            if generation == self.generation:',
+        '                self.clear()',
+        '                self.list.addWidget(label("Could not reach Modrinth. Check your connection.", "muted"))',
+        '                self.more.hide()',
+        '',
+        '        workers.run(modrinth.search, query, kind, version, loader, offset, 20, sort, on_result=done, on_error=failed)',
+        '',
+        '    def load_more(self) -> None:',
+        '        self.offset += 20',
+        '        self.fetch(self.generation)',
+        '',
+        '    def clear(self) -> None:',
+        '        while self.list.count():',
+        '            item = self.list.takeAt(0)',
+        '            if item.widget():',
+        '                item.widget().deleteLater()',
+        '',
+        '    def install(self, hit: modrinth.Hit, btn) -> None:',
+        '        btn.setEnabled(False)',
+        '        btn.setText("Installing")',
+        '',
+        '        def finished(result) -> None:',
+        '            btn.setText("Installed")',
+        '            self.ctx.status.emit("", 0, 0)',
+        '            self.ctx.instances_changed.emit()',
+        '            self.ctx.message(trf("{name} installed", name=hit.title), "ok")',
+        '',
+        '        def failed(exc) -> None:',
+        '            btn.setEnabled(True)',
+        '            btn.setText("Retry")',
+        '            self.ctx.report_error(exc)',
+        '',
+        '        if hit.kind == "modpack":',
+        '            workers.run(modrinth.install_modpack, hit.project_id, hit.title, on_result=finished, on_error=failed, on_progress=self.ctx.progress)',
+        '            return',
+        '        instance = self.selected_instance()',
+        '        if instance is None:',
+        '            btn.setEnabled(True)',
+        '            btn.setText("Install")',
+        '            self.ctx.message("Create an instance first", "error")',
+        '            return',
+        '        workers.run(modrinth.install_content, instance, hit.project_id, hit.kind, on_result=finished, on_error=failed, on_progress=self.ctx.progress)',
+        '',
+        '    def showEvent(self, event) -> None:',
+        '        if not self.hits and self.list.count() == 0:',
+        '            self.reload()',
+        '        super().showEvent(event)',
+    ])),
+    'spark_launcher.ui.pages.home': (False, "\n".join([
+        'from typing import List',
+        '',
+        'from PySide6.QtCore import Qt',
+        'from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget',
+        '',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.core import instances, modrinth',
+        'from spark_launcher.ui import theme, voxel, workers',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.pages.common import InstanceCard, ago, meta_line, page_layout, scroll_page',
+        'from spark_launcher.ui.widgets import Art, RemoteIcon, button, human_count, human_time, label',
+        '',
+        '',
+        'class Hero(Art):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__("spark-hero", radius=22)',
+        '        self.ctx = ctx',
+        '        self.setFixedHeight(228)',
+        '        self.setAttribute(Qt.WA_TransparentForMouseEvents, False)',
+        '        self.layout_ = QVBoxLayout(self)',
+        '        self.layout_.setContentsMargins(40, 26, 40, 28)',
+        '        self.layout_.setSpacing(8)',
+        '        self.tag = label("", "tag")',
+        '        self.title = label("", "h1")',
+        '        self.title.setStyleSheet("font-size: 40px; font-weight: 800; color: white;")',
+        '        self.meta = label("", "")',
+        '        self.meta.setStyleSheet("color: rgba(255,255,255,200); font-size: 14px;")',
+        '        self.play = button("Play", "play")',
+        '        self.manage = button("Manage")',
+        '        row = QHBoxLayout()',
+        '        row.setSpacing(12)',
+        '        row.addWidget(self.play)',
+        '        row.addWidget(self.manage)',
+        '        row.addStretch(1)',
+        '        top = QHBoxLayout()',
+        '        top.addWidget(self.tag)',
+        '        top.addStretch(1)',
+        '        self.layout_.addLayout(top)',
+        '        self.layout_.addStretch(1)',
+        '        self.layout_.addWidget(self.title)',
+        '        self.layout_.addWidget(self.meta)',
+        '        self.layout_.addSpacing(10)',
+        '        self.layout_.addLayout(row)',
+        '        self.current = None',
+        '        self.play.clicked.connect(self.on_play)',
+        '        self.manage.clicked.connect(self.on_manage)',
+        '',
+        '    def show_instance(self, instance) -> None:',
+        '        self.current = instance',
+        '        if instance is None:',
+        '            self.set_seed("spark-hero", "S")',
+        '            self.tag.setText("GET STARTED")',
+        '            self.title.setText("Create your first instance")',
+        '            self.meta.setText("Pick a version and a mod loader. Spark Launcher downloads everything it needs.")',
+        '            self.play.setText("New instance")',
+        '            self.manage.hide()',
+        '            return',
+        '        self.set_seed(instance.name, "", voxel.LOADER_KIND.get(instance.loader, ""))',
+        '        self.tag.setText("CONTINUE PLAYING")',
+        '        self.title.setText(instance.name)',
+        '        self.meta.setText(f"{meta_line(instance)}   ·   {ago(instance.last_played)}   ·   {human_time(instance.play_seconds) if instance.play_seconds else tr(\'no playtime yet\')}")',
+        '        running = instance.id in self.ctx.games',
+        '        busy = instance.id in self.ctx.busy',
+        '        self.play.setText(tr("Running") if running else tr("Working") if busy else tr("Play"))',
+        '        self.play.setEnabled(not running and not busy)',
+        '        self.manage.show()',
+        '',
+        '    def on_play(self) -> None:',
+        '        if self.current is None:',
+        '            self.ctx.navigate.emit("library:new")',
+        '        else:',
+        '            self.ctx.play(self.current.id)',
+        '',
+        '    def on_manage(self) -> None:',
+        '        if self.current is not None:',
+        '            self.ctx.navigate.emit(f"library:{self.current.id}")',
+        '',
+        '',
+        'class TrendingCard(QWidget):',
+        '    def __init__(self, hit: modrinth.Hit, ctx: Context):',
+        '        super().__init__()',
+        '        self.setObjectName("card")',
+        '        self.setAttribute(Qt.WA_StyledBackground, True)',
+        '        self.setStyleSheet(f"QWidget#card {{ background: {theme.SURFACE}; border: 1px solid {theme.BORDER}; border-radius: 14px; }}")',
+        '        self.setFixedHeight(84)',
+        '        layout = QHBoxLayout(self)',
+        '        layout.setContentsMargins(14, 12, 14, 12)',
+        '        icon = RemoteIcon(52)',
+        '        icon.load(hit.icon_url)',
+        '        layout.addWidget(icon)',
+        '        col = QVBoxLayout()',
+        '        col.setSpacing(2)',
+        '        name = label(hit.title, "h3")',
+        '        name.setText(name.fontMetrics().elidedText(hit.title, Qt.ElideRight, 170))',
+        '        col.addWidget(name)',
+        '        col.addWidget(label(f"{human_count(hit.downloads)} downloads", "muted"))',
+        '        layout.addLayout(col, 1)',
+        '',
+        '',
+        'class HomePage(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        inner = QWidget()',
+        '        self.layout_ = page_layout(inner)',
+        '        self.greeting = label("", "h2")',
+        '        self.sub = label("Everything you play, in one place.", "muted")',
+        '        self.hero = Hero(ctx)',
+        '        head = QVBoxLayout()',
+        '        head.setSpacing(2)',
+        '        head.addWidget(self.greeting)',
+        '        head.addWidget(self.sub)',
+        '        self.layout_.addLayout(head)',
+        '        self.layout_.addWidget(self.hero)',
+        '        bar = QHBoxLayout()',
+        '        bar.addWidget(label("Your instances", "h2"))',
+        '        bar.addStretch(1)',
+        '        all_btn = button("View all", "ghost")',
+        '        all_btn.clicked.connect(self.open_library)',
+        '        bar.addWidget(all_btn)',
+        '        self.layout_.addLayout(bar)',
+        '        self.cards = QHBoxLayout()',
+        '        self.cards.setSpacing(16)',
+        '        self.layout_.addLayout(self.cards)',
+        '        bar2 = QHBoxLayout()',
+        '        bar2.addWidget(label("Popular on Modrinth", "h2"))',
+        '        bar2.addStretch(1)',
+        '        more = button("Browse", "ghost")',
+        '        more.clicked.connect(self.open_discover)',
+        '        bar2.addWidget(more)',
+        '        self.layout_.addLayout(bar2)',
+        '        self.trend = QHBoxLayout()',
+        '        self.trend.setSpacing(16)',
+        '        self.layout_.addLayout(self.trend)',
+        '        self.layout_.addStretch(1)',
+        '        outer = QVBoxLayout(self)',
+        '        outer.setContentsMargins(0, 0, 0, 0)',
+        '        outer.addWidget(scroll_page(inner))',
+        '        ctx.instances_changed.connect(self.refresh)',
+        '        ctx.accounts_changed.connect(self.refresh)',
+        '        self.loaded = False',
+        '        self.refresh()',
+        '',
+        '    def open_library(self) -> None:',
+        '        self.ctx.navigate.emit("library")',
+        '',
+        '    def open_discover(self) -> None:',
+        '        self.ctx.navigate.emit("discover")',
+        '',
+        '    def clear(self, layout) -> None:',
+        '        while layout.count():',
+        '            item = layout.takeAt(0)',
+        '            if item.widget():',
+        '                item.widget().deleteLater()',
+        '',
+        '    def refresh(self) -> None:',
+        '        items = self.ctx.all_instances()',
+        '        account = self.ctx.active_account()',
+        '        self.greeting.setText(trf("Welcome back, {name}", name=account.name) if account else tr("Welcome to Spark Launcher"))',
+        '        pick = next((i for i in items if i.id == self.ctx.settings.last_instance), items[0] if items else None)',
+        '        self.hero.show_instance(pick)',
+        '        self.clear(self.cards)',
+        '        if not items:',
+        '            note = label("Nothing here yet. Your instances will show up here.", "muted")',
+        '            self.cards.addWidget(note)',
+        '            self.cards.addStretch(1)',
+        '        else:',
+        '            for item in items[:4]:',
+        '                state = "Running" if item.id in self.ctx.games else "Working" if item.id in self.ctx.busy else ""',
+        '                card = InstanceCard(item, state)',
+        '                card.play_clicked.connect(self.ctx.play)',
+        '                card.opened.connect(self.open_instance)',
+        '                self.cards.addWidget(card)',
+        '            self.cards.addStretch(1)',
+        '',
+        '    def open_instance(self, instance_id: str) -> None:',
+        '        self.ctx.navigate.emit(f"library:{instance_id}")',
+        '',
+        '    def load_trending(self) -> None:',
+        '        if self.loaded:',
+        '            return',
+        '        self.loaded = True',
+        '',
+        '        def fetch():',
+        '            return modrinth.search("", "mod", limit=4, sort="downloads")',
+        '',
+        '        def done(hits: List[modrinth.Hit]) -> None:',
+        '            self.clear(self.trend)',
+        '            for hit in hits:',
+        '                self.trend.addWidget(TrendingCard(hit, self.ctx), 1)',
+        '',
+        '        def failed(exc) -> None:',
+        '            self.loaded = False',
+        '            self.clear(self.trend)',
+        '            self.trend.addWidget(label("Could not load Modrinth right now.", "muted"))',
+        '',
+        '        workers.run(fetch, on_result=done, on_error=failed)',
+        '',
+        '    def showEvent(self, event) -> None:',
+        '        self.load_trending()',
+        '        super().showEvent(event)',
+    ])),
+    'spark_launcher.ui.pages.library': (False, "\n".join([
+        'from pathlib import Path',
+        'from typing import Optional',
+        '',
+        'from PySide6.QtCore import QUrl, Qt',
+        'from PySide6.QtGui import QDesktopServices',
+        'from PySide6.QtWidgets import (QComboBox, QDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,',
+        '                               QListWidgetItem, QMessageBox, QSlider, QStackedWidget, QVBoxLayout, QWidget)',
+        '',
+        'from spark_launcher.core import installer, instances, sysinfo, versions',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.ui import icons, theme, voxel, workers',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.dialogs import AddGameDialog, LogDialog',
+        'from spark_launcher.ui.pages.common import InstanceCard, ago, meta_line, scroll_page',
+        'from spark_launcher.ui.pages.worlds import WorldsTab',
+        'from spark_launcher.ui.widgets import Art, Segmented, button, human_time, label',
+        '',
+        '',
+        'class DetailPanel(QFrame):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.instance: Optional[instances.Instance] = None',
+        '        self.setObjectName("panel")',
+        '        self.setFixedWidth(420)',
+        '        layout = QVBoxLayout(self)',
+        '        layout.setContentsMargins(18, 18, 18, 18)',
+        '        layout.setSpacing(12)',
+        '        self.art = Art("x", radius=12)',
+        '        self.art.setFixedHeight(96)',
+        '        layout.addWidget(self.art)',
+        '        self.title = label("", "h2")',
+        '        self.meta = label("", "muted")',
+        '        self.where = label("", "muted", wrap=True)',
+        '        self.where.setTextInteractionFlags(Qt.TextSelectableByMouse)',
+        '        layout.addWidget(self.title)',
+        '        layout.addWidget(self.meta)',
+        '        layout.addWidget(self.where)',
+        '        row = QHBoxLayout()',
+        '        self.play = button("Play", "play")',
+        '        self.play.clicked.connect(self.on_play)',
+        '        self.folder = button("Folder")',
+        '        self.folder.clicked.connect(self.open_folder)',
+        '        row.addWidget(self.play, 1)',
+        '        row.addWidget(self.folder)',
+        '        layout.addLayout(row)',
+        '        self.tab_keys = ["content", "worlds", "settings"]',
+        '        self.tabs = Segmented([("content", "Content"), ("worlds", "Worlds"), ("settings", "Settings")])',
+        '        self.tabs.changed.connect(self.on_tab)',
+        '        layout.addWidget(self.tabs)',
+        '        self.pages = QStackedWidget()',
+        '        layout.addWidget(self.pages, 1)',
+        '        self.pages.addWidget(self.build_content())',
+        '        self.worlds = WorldsTab(ctx)',
+        '        self.pages.addWidget(self.worlds)',
+        '        self.pages.addWidget(self.build_settings())',
+        '',
+        '    def build_content(self) -> QWidget:',
+        '        page = QWidget()',
+        '        col = QVBoxLayout(page)',
+        '        col.setContentsMargins(0, 4, 0, 0)',
+        '        col.setSpacing(10)',
+        '        self.kind = Segmented([("mod", "Mods"), ("resourcepack", "Packs"), ("shader", "Shaders")])',
+        '        self.kind.changed.connect(self.reload_content)',
+        '        col.addWidget(self.kind)',
+        '        self.files = QListWidget()',
+        '        self.files.itemChanged.connect(self.on_toggle)',
+        '        col.addWidget(self.files, 1)',
+        '        row = QHBoxLayout()',
+        '        remove = button("Remove selected", "danger")',
+        '        remove.clicked.connect(self.remove_selected)',
+        '        add = button("Find more")',
+        '        add.clicked.connect(self.find_more)',
+        '        row.addWidget(add)',
+        '        row.addStretch(1)',
+        '        row.addWidget(remove)',
+        '        col.addLayout(row)',
+        '        return page',
+        '',
+        '    def build_settings(self) -> QWidget:',
+        '        page = QWidget()',
+        '        col = QVBoxLayout(page)',
+        '        col.setContentsMargins(0, 2, 6, 2)',
+        '        col.setSpacing(8)',
+        '        form = QFormLayout()',
+        '        form.setSpacing(8)',
+        '        form.setLabelAlignment(Qt.AlignLeft)',
+        '        self.name = QLineEdit()',
+        '        self.version = QComboBox()',
+        '        self.version.currentTextChanged.connect(self.refresh_loader_versions)',
+        '        self.loader = QComboBox()',
+        '        for key in versions.LOADERS:',
+        '            self.loader.addItem(versions.LOADER_LABELS[key], key)',
+        '        self.loader.currentIndexChanged.connect(self.refresh_loader_versions)',
+        '        self.loader_version = QComboBox()',
+        '        self.update_btn = button("Update", "primary")',
+        '        self.update_btn.clicked.connect(self.update_version)',
+        '        form.addRow(label("Name", "muted"), self.name)',
+        '        form.addRow(label("Minecraft version", "muted"), self.version)',
+        '        form.addRow(label("Game type", "muted"), self.loader)',
+        '        form.addRow(label("Loader build", "muted"), self.loader_version)',
+        '        form.addRow(QLabel(""), self.update_btn)',
+        '        ram_row = QWidget()',
+        '        ram_box = QHBoxLayout(ram_row)',
+        '        ram_box.setContentsMargins(0, 0, 0, 0)',
+        '        self.ram = QSlider(Qt.Horizontal)',
+        '        self.ram.setRange(0, 4096 // 256)',
+        '        self.ram_label = label("", "h3")',
+        '        self.ram_label.setMinimumWidth(80)',
+        '        self.ram.valueChanged.connect(self.on_ram)',
+        '        ram_box.addWidget(self.ram, 1)',
+        '        ram_box.addWidget(self.ram_label)',
+        '        form.addRow(label("Memory", "muted"), ram_row)',
+        '        self.jvm = QLineEdit()',
+        '        self.jvm.setPlaceholderText("-Dexample=1")',
+        '        form.addRow(label("Extra Java flags", "muted"), self.jvm)',
+        '        col.addLayout(form)',
+        '        col.addStretch(1)',
+        '        save = button("Save")',
+        '        save.clicked.connect(self.save)',
+        '        dup = button("Duplicate")',
+        '        dup.clicked.connect(self.duplicate)',
+        '        log = button("Log")',
+        '        log.clicked.connect(self.show_log)',
+        '        delete = button("Delete", "danger")',
+        '        delete.clicked.connect(self.delete)',
+        '        row2 = QHBoxLayout()',
+        '        row2.setSpacing(8)',
+        '        for widget in (save, dup, log, delete):',
+        '            row2.addWidget(widget)',
+        '        col.addLayout(row2)',
+        '        return page',
+        '',
+        '    def on_ram(self, value: int) -> None:',
+        '        self.ram_label.setText("Default" if value == 0 else f"{value * 256} MB")',
+        '',
+        '    def on_tab(self, key: str) -> None:',
+        '        self.pages.setCurrentIndex(self.tab_keys.index(key))',
+        '        if key == "worlds":',
+        '            self.worlds.reload()',
+        '',
+        '    def show_instance(self, instance: Optional[instances.Instance]) -> None:',
+        '        self.instance = instance',
+        '        if instance is None:',
+        '            return',
+        '        self.art.set_seed(instance.name, "", voxel.LOADER_KIND.get(instance.loader, ""))',
+        '        self.title.setText(instance.name)',
+        '        self.meta.setText(f"{meta_line(instance)}   ·   {ago(instance.last_played)}   ·   {human_time(instance.play_seconds) if instance.play_seconds else tr(\'no playtime\')}")',
+        '        running = instance.id in self.ctx.games',
+        '        busy = instance.id in self.ctx.busy',
+        '        self.where.setText(f"{tr(\'Imported\') if instance.imported else tr(\'Created\')}  ·  {instance.game_dir}")',
+        '        self.play.setText(tr("Stop") if running else tr("Working") if busy else tr("Play"))',
+        '        self.play.setEnabled(not busy)',
+        '        self.name.setText(instance.name)',
+        '        self.ram.setValue(instance.ram_mb // 256)',
+        '        self.jvm.setText(instance.jvm_args)',
+        '        self.version.blockSignals(True)',
+        '        self.version.clear()',
+        '        self.version.addItem(instance.mc_version)',
+        '        self.version.blockSignals(False)',
+        '        self.loader.blockSignals(True)',
+        '        self.loader.setCurrentIndex(max(0, self.loader.findData(instance.loader)))',
+        '        self.loader.blockSignals(False)',
+        '        self.loader_version.clear()',
+        '        if instance.loader_version:',
+        '            self.loader_version.addItem(instance.loader_version, instance.loader_version)',
+        '        self.load_version_list(instance)',
+        '        self.reload_content()',
+        '        self.worlds.show_instance(instance)',
+        '',
+        '    def reload_content(self, *_args) -> None:',
+        '        self.files.blockSignals(True)',
+        '        self.files.clear()',
+        '        if self.instance is not None:',
+        '            for path in instances.list_content(self.instance, self.kind.value):',
+        '                enabled = path.suffix != ".disabled"',
+        '                shown = path.name[:-9] if not enabled else path.name',
+        '                item = QListWidgetItem(shown)',
+        '                item.setData(Qt.UserRole, str(path))',
+        '                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)',
+        '                item.setCheckState(Qt.Checked if enabled else Qt.Unchecked)',
+        '                self.files.addItem(item)',
+        '        self.files.blockSignals(False)',
+        '        if self.instance is not None and self.files.count() == 0:',
+        '            empty = QListWidgetItem(tr("Nothing here yet. Use Find more to add one."))',
+        '            empty.setFlags(Qt.NoItemFlags)',
+        '            self.files.addItem(empty)',
+        '',
+        '    def on_toggle(self, item: QListWidgetItem) -> None:',
+        '        if not item.data(Qt.UserRole):',
+        '            return',
+        '        path = Path(item.data(Qt.UserRole))',
+        '        try:',
+        '            target = instances.set_content_enabled(path, item.checkState() == Qt.Checked)',
+        '        except OSError:',
+        '            self.ctx.message("Could not change that file", "error")',
+        '            self.reload_content()',
+        '            return',
+        '        item.setData(Qt.UserRole, str(target))',
+        '',
+        '    def remove_selected(self) -> None:',
+        '        item = self.files.currentItem()',
+        '        if item is None or not item.data(Qt.UserRole):',
+        '            return',
+        '        try:',
+        '            Path(item.data(Qt.UserRole)).unlink()',
+        '        except OSError:',
+        '            self.ctx.message("Could not remove that file", "error")',
+        '        self.reload_content()',
+        '',
+        '    def find_more(self) -> None:',
+        '        if self.instance is not None:',
+        '            self.ctx.navigate.emit(f"discover:{self.instance.id}:{self.kind.value}")',
+        '',
+        '    def on_play(self) -> None:',
+        '        if self.instance is None:',
+        '            return',
+        '        if self.instance.id in self.ctx.games:',
+        '            self.ctx.stop(self.instance.id)',
+        '        else:',
+        '            self.ctx.settings.last_instance = self.instance.id',
+        '            self.ctx.save_settings()',
+        '            self.ctx.play(self.instance.id)',
+        '',
+        '    def open_folder(self) -> None:',
+        '        if self.instance is not None:',
+        '            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.instance.game_dir)))',
+        '',
+        '    def save(self) -> None:',
+        '        if self.instance is None:',
+        '            return',
+        '        name = self.name.text().strip()',
+        '        if not name:',
+        '            self.ctx.message("Name cannot be empty", "error")',
+        '            return',
+        '        self.instance.name = name',
+        '        self.instance.ram_mb = self.ram.value() * 256',
+        '        self.instance.jvm_args = self.jvm.text().strip()',
+        '        instances.save(self.instance)',
+        '        self.ctx.instances_changed.emit()',
+        '        self.ctx.message("Saved", "ok")',
+        '',
+        '    def duplicate(self) -> None:',
+        '        if self.instance is None:',
+        '            return',
+        '        instance = self.instance',
+        '        workers.run(instances.duplicate, instance, on_result=lambda c: self.ctx.instances_changed.emit(), on_error=self.ctx.report_error)',
+        '',
+        '    def load_version_list(self, instance: instances.Instance) -> None:',
+        '        def done(items) -> None:',
+        '            if self.instance is None or self.instance.id != instance.id:',
+        '                return',
+        '            current = self.version.currentText()',
+        '            self.version.blockSignals(True)',
+        '            self.version.clear()',
+        '            self.version.addItems([item.id for item in items])',
+        '            if current:',
+        '                self.version.setCurrentText(current)',
+        '            self.version.blockSignals(False)',
+        '',
+        '        workers.run(versions.list_versions, False, on_result=done, on_error=self.ctx.report_error)',
+        '',
+        '    def refresh_loader_versions(self, *_args) -> None:',
+        '        if self.instance is None:',
+        '            return',
+        '        loader = self.loader.currentData() or "vanilla"',
+        '        mc_version = self.version.currentText().strip()',
+        '        if loader == "vanilla" or not mc_version:',
+        '            self.loader_version.clear()',
+        '            self.loader_version.addItem(tr("Not needed"), "")',
+        '            return',
+        '        current = self.loader_version.currentData() or self.instance.loader_version',
+        '',
+        '        def done(items) -> None:',
+        '            self.loader_version.clear()',
+        '            for value in items[:200]:',
+        '                self.loader_version.addItem(value, value)',
+        '            if current:',
+        '                index = self.loader_version.findData(current)',
+        '                if index >= 0:',
+        '                    self.loader_version.setCurrentIndex(index)',
+        '',
+        '        workers.run(versions.loader_versions, loader, mc_version, on_result=done, on_error=self.ctx.report_error)',
+        '',
+        '    def update_version(self) -> None:',
+        '        if self.instance is None:',
+        '            return',
+        '        if self.instance.id in self.ctx.games:',
+        '            self.ctx.message("Stop the game before updating this instance", "error")',
+        '            return',
+        '        mc_version = self.version.currentText().strip()',
+        '        loader = self.loader.currentData() or "vanilla"',
+        '        loader_version = self.loader_version.currentData() or ""',
+        '        if not mc_version:',
+        '            self.ctx.message("Pick a Minecraft version", "error")',
+        '            return',
+        '        if (mc_version, loader, loader_version) == (self.instance.mc_version, self.instance.loader, self.instance.loader_version):',
+        '            self.ctx.message("This instance already uses that version", "ok")',
+        '            return',
+        '        question = trf("Download Minecraft {version} and rebuild {name} in place? Mods and worlds stay.",',
+        '                       version=mc_version, name=self.instance.name)',
+        '        if QMessageBox.question(self, tr("Update instance"), question) != QMessageBox.Yes:',
+        '            return',
+        '        instance = self.instance',
+        '        instance.name = self.name.text().strip() or instance.name',
+        '        instance.ram_mb = self.ram.value() * 256',
+        '        instance.jvm_args = self.jvm.text().strip()',
+        '        instances.save(instance)',
+        '',
+        '        def finished(result) -> None:',
+        '            self.ctx.instances_changed.emit()',
+        '            self.ctx.message(trf("Updated to {version}", version=result.mc_version), "ok")',
+        '',
+        '        self.ctx.message(tr("Updating"), "ok")',
+        '        workers.run(instances.update, instance, mc_version, loader, loader_version, on_result=finished, on_error=self.ctx.report_error)',
+        '',
+        '    def delete(self) -> None:',
+        '        if self.instance is None or self.instance.id in self.ctx.games:',
+        '            self.ctx.message("Stop the game before deleting this instance", "error")',
+        '            return',
+        '        instance = self.instance',
+        '        files, _reason = instances.removable_files(instance)',
+        '        text = trf("Delete {name} from the launcher?", name=instance.name)',
+        '        if files:',
+        '            text = text + "\\n\\n" + trf("Its game folder is deleted too: {path}", path=instance.source)',
+        '        elif instance.source:',
+        '            text = text + "\\n\\n" + trf("The game files in {path} are kept.", path=instance.source)',
+        '        if QMessageBox.question(self, tr("Delete instance"), text) != QMessageBox.Yes:',
+        '            return',
+        '        if files:',
+        '            question = trf("This permanently deletes these files:\\n\\n{path}", path=instance.source)',
+        '            answer = QMessageBox.question(self, tr("Delete game files"), question,',
+        '                                          QMessageBox.Yes | QMessageBox.No, QMessageBox.No)',
+        '            if answer != QMessageBox.Yes:',
+        '                files = False',
+        '        try:',
+        '            instances.delete(instance, remove_files=files)',
+        '        except (ValueError, OSError) as exc:',
+        '            self.ctx.message(str(exc), "error")',
+        '            return',
+        '        self.instance = None',
+        '        self.ctx.instances_changed.emit()',
+        '        self.ctx.message(tr("Instance deleted"), "ok")',
+        '',
+        '    def show_log(self) -> None:',
+        '        if self.instance is None:',
+        '            return',
+        '        LogDialog(self.window(), f"{self.instance.name} log", self.ctx.game_logs.get(self.instance.id, ["No output yet."])).exec()',
+        '',
+        '',
+        'class LibraryPage(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.selected = ""',
+        '        root = QHBoxLayout(self)',
+        '        root.setContentsMargins(36, 30, 36, 30)',
+        '        root.setSpacing(24)',
+        '        left = QVBoxLayout()',
+        '        left.setSpacing(16)',
+        '        head = QHBoxLayout()',
+        '        head.addWidget(label("Library", "h1"))',
+        '        head.addStretch(1)',
+        '        self.search = QLineEdit()',
+        '        self.search.setPlaceholderText("Search instances")',
+        '        self.search.setFixedWidth(240)',
+        '        self.search.textChanged.connect(self.refresh)',
+        '        head.addWidget(self.search)',
+        '        new = button("Add game", "primary")',
+        '        new.clicked.connect(self.new_instance)',
+        '        head.addWidget(new)',
+        '        left.addLayout(head)',
+        '        self.grid_host = QWidget()',
+        '        self.grid = QGridLayout(self.grid_host)',
+        '        self.grid.setContentsMargins(0, 0, 0, 0)',
+        '        self.grid.setSpacing(16)',
+        '        self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)',
+        '        left.addWidget(scroll_page(self.grid_host), 1)',
+        '        self.empty = QWidget()',
+        '        empty_col = QVBoxLayout(self.empty)',
+        '        empty_col.setAlignment(Qt.AlignCenter)',
+        '        empty_col.setSpacing(12)',
+        '        empty_icon = QLabel()',
+        '        empty_icon.setPixmap(icons.pixmap("chest", 64))',
+        '        empty_icon.setAlignment(Qt.AlignCenter)',
+        '        empty_col.addWidget(empty_icon)',
+        '        empty_text = label("No instances yet. Create one to get started.", "muted")',
+        '        empty_text.setAlignment(Qt.AlignCenter)',
+        '        empty_col.addWidget(empty_text)',
+        '        left.addWidget(self.empty)',
+        '        root.addLayout(left, 1)',
+        '        self.detail = DetailPanel(ctx)',
+        '        self.detail.hide()',
+        '        root.addWidget(self.detail)',
+        '        ctx.instances_changed.connect(self.refresh)',
+        '        ctx.game_started.connect(self.refresh_detail)',
+        '        ctx.game_stopped.connect(self.refresh_detail)',
+        '        self.refresh()',
+        '',
+        '    def open_with(self, arg: str) -> None:',
+        '        if arg == "new":',
+        '            self.new_instance()',
+        '        elif arg:',
+        '            self.selected = arg',
+        '            self.refresh()',
+        '',
+        '    def refresh_detail(self, *_args) -> None:',
+        '        self.refresh()',
+        '',
+        '    def columns(self, with_detail: bool) -> int:',
+        '        available = self.width() - 72 - (444 if with_detail else 0)',
+        '        return max(1, (available + 16) // 264)',
+        '',
+        '    def refresh(self, *_args) -> None:',
+        '        while self.grid.count():',
+        '            item = self.grid.takeAt(0)',
+        '            if item.widget():',
+        '                item.widget().deleteLater()',
+        '        items = self.ctx.all_instances()',
+        '        text = self.search.text().strip().lower()',
+        '        if text:',
+        '            items = [i for i in items if text in i.name.lower() or text in i.mc_version]',
+        '        all_items = self.ctx.all_instances()',
+        '        if self.selected and not any(i.id == self.selected for i in all_items):',
+        '            self.selected = ""',
+        '        cols = self.columns(bool(self.selected))',
+        '        for index, item in enumerate(items):',
+        '            state = "Running" if item.id in self.ctx.games else "Working" if item.id in self.ctx.busy else ""',
+        '            card = InstanceCard(item, state, item.id == self.selected)',
+        '            card.opened.connect(self.select)',
+        '            card.play_clicked.connect(self.play)',
+        '            self.grid.addWidget(card, index // cols, index % cols)',
+        '        self.empty.setVisible(not all_items)',
+        '        current = next((i for i in all_items if i.id == self.selected), None)',
+        '        self.detail.setVisible(current is not None)',
+        '        self.detail.show_instance(current)',
+        '',
+        '    def select(self, instance_id: str) -> None:',
+        '        self.selected = instance_id',
+        '        self.refresh()',
+        '',
+        '    def play(self, instance_id: str) -> None:',
+        '        self.ctx.settings.last_instance = instance_id',
+        '        self.ctx.save_settings()',
+        '        self.ctx.play(instance_id)',
+        '',
+        '    def new_instance(self) -> None:',
+        '        dialog = AddGameDialog(self.window())',
+        '        if dialog.exec() != QDialog.Accepted:',
+        '            return',
+        '        folder = dialog.folder_text()',
+        '        name = dialog.name.text().strip()',
+        '        if dialog.mode == "add":',
+        '            item = dialog.picked()',
+        '            instance = instances.add_imported(name, folder, item.mc_version, item.loader, item.loader_version, item.version_id)',
+        '            self.selected = instance.id',
+        '            self.ctx.instances_changed.emit()',
+        '            self.ctx.message(trf("{name} added", name=instance.name), "ok")',
+        '            return',
+        '        _, version, loader, loader_version, ram_mb = dialog.result_values()',
+        '        try:',
+        '            Path(folder).mkdir(parents=True, exist_ok=True)',
+        '            instance = instances.create(name, version, loader, loader_version)',
+        '            instance.ram_mb = ram_mb',
+        '            instance.source = folder',
+        '            instance.owned = True',
+        '            instances.save(instance)',
+        '        except (ValueError, OSError) as exc:',
+        '            self.ctx.message(str(exc), "error")',
+        '            return',
+        '        self.selected = instance.id',
+        '        self.ctx.instances_changed.emit()',
+        '        self.ctx.install(instance)',
+        '',
+        '    def resizeEvent(self, event) -> None:',
+        '        super().resizeEvent(event)',
+        '        self.refresh()',
+    ])),
+    'spark_launcher.ui.pages.servers': (False, "\n".join([
+        'from typing import Optional',
+        '',
+        'from PySide6.QtCore import QTimer, Qt',
+        'from PySide6.QtWidgets import QDialog, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QVBoxLayout, QWidget',
+        '',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.core import servers',
+        'from spark_launcher.ui import workers',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.dialogs import NewServerDialog',
+        'from spark_launcher.ui.widgets import Art, button, label',
+        '',
+        '',
+        'class ServersPage(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.procs = {}',
+        '        self.busy = set()',
+        '        self.current: Optional[servers.Server] = None',
+        '        root = QHBoxLayout(self)',
+        '        root.setContentsMargins(36, 30, 36, 30)',
+        '        root.setSpacing(24)',
+        '        left = QVBoxLayout()',
+        '        left.setSpacing(14)',
+        '        left.addWidget(label("Servers", "h1"))',
+        '        left.addWidget(label("Host a world for friends from this computer.", "muted", wrap=True))',
+        '        self.list = QListWidget()',
+        '        self.list.setFixedWidth(300)',
+        '        self.list.currentRowChanged.connect(self.on_select)',
+        '        left.addWidget(self.list, 1)',
+        '        self.none = label("No servers yet. Create one to host a world for friends.", "muted", wrap=True)',
+        '        left.addWidget(self.none)',
+        '        new = button("New server", "primary")',
+        '        new.clicked.connect(self.new_server)',
+        '        left.addWidget(new)',
+        '        root.addLayout(left)',
+        '        panel = QVBoxLayout()',
+        '        panel.setSpacing(12)',
+        '        self.title = label("Select or create a server", "h2")',
+        '        self.meta = label("", "muted")',
+        '        panel.addWidget(self.title)',
+        '        panel.addWidget(self.meta)',
+        '        row = QHBoxLayout()',
+        '        self.start = button("Start", "primary")',
+        '        self.start.clicked.connect(self.start_stop)',
+        '        self.kill = button("Force stop", "danger")',
+        '        self.kill.clicked.connect(self.force_stop)',
+        '        self.delete = button("Delete", "danger")',
+        '        self.delete.clicked.connect(self.delete_server)',
+        '        row.addWidget(self.start)',
+        '        row.addWidget(self.kill)',
+        '        row.addStretch(1)',
+        '        row.addWidget(self.delete)',
+        '        panel.addLayout(row)',
+        '        self.console = QPlainTextEdit()',
+        '        self.console.setReadOnly(True)',
+        '        self.console.setMaximumBlockCount(5000)',
+        '        self.console.setStyleSheet("font-family: Consolas, \'Cascadia Mono\', monospace; font-size: 12px;")',
+        '        panel.addWidget(self.console, 1)',
+        '        self.command = QLineEdit()',
+        '        self.command.setPlaceholderText("Type a command and press Enter")',
+        '        self.command.returnPressed.connect(self.send_command)',
+        '        panel.addWidget(self.command)',
+        '        root.addLayout(panel, 1)',
+        '        self.timer = QTimer(self)',
+        '        self.timer.setInterval(200)',
+        '        self.timer.timeout.connect(self.pump)',
+        '        self.timer.start()',
+        '        self.refresh()',
+        '',
+        '    def refresh(self) -> None:',
+        '        selected = self.current.id if self.current else ""',
+        '        self.list.blockSignals(True)',
+        '        self.list.clear()',
+        '        items = servers.load_all()',
+        '        for server in items:',
+        '            item = QListWidgetItem(f"{server.name}\\n{server.kind.title()} {server.mc_version}")',
+        '            item.setData(Qt.UserRole, server.id)',
+        '            self.list.addItem(item)',
+        '            if server.id == selected:',
+        '                self.list.setCurrentItem(item)',
+        '        self.list.blockSignals(False)',
+        '        self.none.setVisible(not items)',
+        '        self.list.setVisible(bool(items))',
+        '        if self.list.currentRow() < 0 and items:',
+        '            self.list.setCurrentRow(0)',
+        '        self.on_select(self.list.currentRow())',
+        '',
+        '    def on_select(self, row: int) -> None:',
+        '        item = self.list.item(row) if row >= 0 else None',
+        '        ident = item.data(Qt.UserRole) if item else ""',
+        '        self.current = next((s for s in servers.load_all() if s.id == ident), None)',
+        '        server = self.current',
+        '        has = server is not None',
+        '        for widget in (self.start, self.kill, self.delete, self.command):',
+        '            widget.setEnabled(has)',
+        '        if not has:',
+        '            self.title.setText("Select or create a server")',
+        '            self.meta.setText("")',
+        '            return',
+        '        self.title.setText(server.name)',
+        '        self.meta.setText(f"{server.kind.title()} {server.mc_version}  ·  {tr(\'Port\')} {server.port}  ·  {server.ram_mb} MB")',
+        '        self.update_buttons()',
+        '',
+        '    def update_buttons(self) -> None:',
+        '        server = self.current',
+        '        if server is None:',
+        '            return',
+        '        proc = self.procs.get(server.id)',
+        '        running = proc is not None and proc.running',
+        '        if server.id in self.busy:',
+        '            self.start.setText("Working")',
+        '            self.start.setEnabled(False)',
+        '        else:',
+        '            self.start.setText("Stop" if running else "Start")',
+        '            self.start.setEnabled(True)',
+        '        self.kill.setEnabled(running)',
+        '',
+        '    def new_server(self) -> None:',
+        '        dialog = NewServerDialog(self.window())',
+        '        if dialog.exec() != QDialog.Accepted:',
+        '            return',
+        '        try:',
+        '            server = servers.create(dialog.name.text(), dialog.kind.value, dialog.version.currentText(), dialog.ram.value(), dialog.port.value())',
+        '        except ValueError as exc:',
+        '            self.ctx.message(str(exc), "error")',
+        '            return',
+        '        server.eula = dialog.eula.isChecked()',
+        '        servers.save(server)',
+        '        self.current = server',
+        '        self.refresh()',
+        '        self.install(server)',
+        '',
+        '    def install(self, server: servers.Server) -> None:',
+        '        self.busy.add(server.id)',
+        '        self.update_buttons()',
+        '',
+        '        def done(result) -> None:',
+        '            self.busy.discard(server.id)',
+        '            self.ctx.status.emit("", 0, 0)',
+        '            self.ctx.message(trf("{name} is ready", name=server.name), "ok")',
+        '            self.update_buttons()',
+        '',
+        '        def failed(exc) -> None:',
+        '            self.busy.discard(server.id)',
+        '            self.update_buttons()',
+        '            self.ctx.report_error(exc)',
+        '',
+        '        workers.run(servers.install, server, on_result=done, on_error=failed, on_progress=self.ctx.progress)',
+        '',
+        '    def start_stop(self) -> None:',
+        '        server = self.current',
+        '        if server is None:',
+        '            return',
+        '        proc = self.procs.get(server.id)',
+        '        if proc is not None and proc.running:',
+        '            proc.stop()',
+        '            return',
+        '        if not server.installed:',
+        '            self.install(server)',
+        '            return',
+        '        s = self.ctx.settings',
+        '',
+        '        def launch():',
+        '            return servers.ServerProcess(server, s.java_path, s.jvm_preset, s.custom_jvm_args)',
+        '',
+        '        def done(process) -> None:',
+        '            self.busy.discard(server.id)',
+        '            self.procs[server.id] = process',
+        '            self.console.clear()',
+        '            self.update_buttons()',
+        '',
+        '        def failed(exc) -> None:',
+        '            self.busy.discard(server.id)',
+        '            self.update_buttons()',
+        '            self.ctx.report_error(exc)',
+        '',
+        '        self.busy.add(server.id)',
+        '        self.update_buttons()',
+        '        workers.run(launch, on_result=done, on_error=failed)',
+        '',
+        '    def force_stop(self) -> None:',
+        '        if self.current:',
+        '            proc = self.procs.get(self.current.id)',
+        '            if proc is not None:',
+        '                proc.kill()',
+        '',
+        '    def delete_server(self) -> None:',
+        '        server = self.current',
+        '        if server is None:',
+        '            return',
+        '        proc = self.procs.get(server.id)',
+        '        if proc is not None and proc.running:',
+        '            self.ctx.message("Stop the server first", "error")',
+        '            return',
+        '        servers.delete(server)',
+        '        self.current = None',
+        '        self.refresh()',
+        '',
+        '    def send_command(self) -> None:',
+        '        text = self.command.text().strip()',
+        '        if not text or self.current is None:',
+        '            return',
+        '        proc = self.procs.get(self.current.id)',
+        '        if proc is not None:',
+        '            proc.send(text)',
+        '            self.console.appendPlainText("> " + text)',
+        '        self.command.clear()',
+        '',
+        '    def pump(self) -> None:',
+        '        if self.current is None:',
+        '            return',
+        '        proc = self.procs.get(self.current.id)',
+        '        if proc is None:',
+        '            return',
+        '        changed = False',
+        '        for _ in range(200):',
+        '            try:',
+        '                line = proc.lines.get_nowait()',
+        '            except Exception:',
+        '                break',
+        '            self.console.appendPlainText(line)',
+        '            changed = True',
+        '        if changed or not proc.running:',
+        '            self.update_buttons()',
+    ])),
+    'spark_launcher.ui.pages.settings': (False, "\n".join([
+        'from PySide6.QtCore import Qt, QTimer',
+        'from PySide6.QtGui import QColor',
+        'from PySide6.QtWidgets import QFrame, QComboBox, QHBoxLayout, QLineEdit, QSlider, QVBoxLayout, QWidget, QCheckBox, QColorDialog, QFileDialog',
+        '',
+        'from spark_launcher import __version__',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.core import i18n, java, jvm, paths, sysinfo',
+        'from spark_launcher.ui import scene, theme, workers',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.pages.common import page_layout, scroll_page',
+        'from spark_launcher.ui.widgets import button, label',
+        '',
+        '',
+        'class Section(QFrame):',
+        '    def __init__(self, title: str, hint: str = ""):',
+        '        super().__init__()',
+        '        self.setObjectName("panel")',
+        '        self.setAttribute(Qt.WA_StyledBackground, True)',
+        '        self.body = QVBoxLayout(self)',
+        '        self.body.setContentsMargins(24, 20, 24, 22)',
+        '        self.body.setSpacing(12)',
+        '        self.body.addWidget(label(title, "h2"))',
+        '        if hint:',
+        '            self.body.addWidget(label(hint, "muted", wrap=True))',
+        '',
+        '',
+        'class SettingsPage(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        s = ctx.settings',
+        '        inner = QWidget()',
+        '        layout = page_layout(inner)',
+        '        layout.addWidget(label("Settings", "h1"))',
+        '',
+        '        look = Section("Appearance", "Colours, background scene and art. Saved separately for each account.")',
+        '        self.preset_box = QComboBox()',
+        '        for key, data in theme.PRESETS.items():',
+        '            self.preset_box.addItem(data["label"], key)',
+        '        self.preset_box.setCurrentIndex(max(0, self.preset_box.findData(s.theme_preset)))',
+        '        self.accent_value = s.accent',
+        '        accent_row = QHBoxLayout()',
+        '        self.accent_btn = button("")',
+        '        self.accent_btn.setFixedWidth(150)',
+        '        self.accent_btn.clicked.connect(self.pick_accent)',
+        '        reset = button("Use theme accent", "ghost")',
+        '        reset.clicked.connect(self.reset_accent)',
+        '        accent_row.addWidget(label("Accent colour", "muted"))',
+        '        accent_row.addWidget(self.accent_btn)',
+        '        accent_row.addWidget(reset)',
+        '        accent_row.addStretch(1)',
+        '        self.scene_box = QComboBox()',
+        '        for key, text in scene.SCENES.items():',
+        '            self.scene_box.addItem(text, key)',
+        '        self.scene_box.addItem("My own image", "custom")',
+        '        self.scene_box.addItem("No background", "off")',
+        '        self.scene_box.setCurrentIndex(max(0, self.scene_box.findData(s.scene)))',
+        '        self.bg_path = s.custom_background',
+        '        bg_row = QHBoxLayout()',
+        '        self.bg_btn = button("Choose image")',
+        '        self.bg_btn.clicked.connect(self.pick_background)',
+        '        bg_row.addWidget(self.scene_box, 1)',
+        '        bg_row.addWidget(self.bg_btn)',
+        '        self.instance_art = QCheckBox("Generated landscape art on instance cards")',
+        '        self.instance_art.setChecked(s.instance_art)',
+        '        look.body.addWidget(label("Theme", "muted"))',
+        '        look.body.addWidget(self.preset_box)',
+        '        look.body.addLayout(accent_row)',
+        '        look.body.addWidget(label("Background", "muted"))',
+        '        look.body.addLayout(bg_row)',
+        '        look.body.addWidget(self.instance_art)',
+        '        layout.addWidget(look)',
+        '        self.show_accent()',
+        '',
+        '        memory = Section("Memory", trf("This computer has {total} GB of RAM. Spark Launcher suggests {rec} GB for most setups.", total=sysinfo.total_ram_mb() // 1024, rec=min(4, sysinfo.recommended_ram_mb() // 1024)))',
+        '        row = QHBoxLayout()',
+        '        self.ram = QSlider(Qt.Horizontal)',
+        '        self.ram.setRange(1024 // 256, 4096 // 256)',
+        '        self.ram.setValue(max(self.ram.minimum(), min(s.default_ram_mb // 256, self.ram.maximum())))',
+        '        self.ram_label = label("", "h3")',
+        '        self.ram_label.setMinimumWidth(80)',
+        '        self.ram.valueChanged.connect(self.on_ram)',
+        '        row.addWidget(self.ram, 1)',
+        '        row.addWidget(self.ram_label)',
+        '        memory.body.addLayout(row)',
+        '        layout.addWidget(memory)',
+        '        self.on_ram(self.ram.value())',
+        '',
+        '        perf = Section("Performance", "Java flags applied to every instance unless it sets its own.")',
+        '        self.preset = QComboBox()',
+        '        for key, text in jvm.PRESET_LABELS.items():',
+        '            self.preset.addItem(text, key)',
+        '        self.preset.setCurrentIndex(max(0, self.preset.findData(s.jvm_preset)))',
+        '        self.custom = QLineEdit(s.custom_jvm_args)',
+        '        self.custom.setPlaceholderText("-XX:+UseZGC -XX:+ZGenerational")',
+        '        self.preset.currentIndexChanged.connect(self.on_preset)',
+        '        perf.body.addWidget(self.preset)',
+        '        perf.body.addWidget(self.custom)',
+        '        layout.addWidget(perf)',
+        '        self.on_preset()',
+        '',
+        '        java_box = Section("Java", "Leave empty to let Spark Launcher download the right runtime for each version.")',
+        '        jrow = QHBoxLayout()',
+        '        self.java_path = QLineEdit(s.java_path)',
+        '        self.java_path.setPlaceholderText("Automatic")',
+        '        browse = button("Browse")',
+        '        browse.clicked.connect(self.browse_java)',
+        '        test = button("Test")',
+        '        test.clicked.connect(self.test_java)',
+        '        jrow.addWidget(self.java_path, 1)',
+        '        jrow.addWidget(browse)',
+        '        jrow.addWidget(test)',
+        '        java_box.body.addLayout(jrow)',
+        '        layout.addWidget(java_box)',
+        '',
+        '        behavior = Section("Launcher")',
+        '        self.close_on_launch = QCheckBox("Hide the launcher while the game is running")',
+        '        self.close_on_launch.setChecked(s.close_on_launch)',
+        '        behavior.body.addWidget(self.close_on_launch)',
+        '        self.demo_mode = QCheckBox("Start the game in demo mode")',
+        '        self.demo_mode.setChecked(s.demo_mode)',
+        '        self.demo_mode.setToolTip(tr("Adds the official Minecraft demo flag, so a version can be tried without owning the game."))',
+        '        behavior.body.addWidget(self.demo_mode)',
+        '        lang_row = QHBoxLayout()',
+        '        lang_row.addWidget(label("Language", "muted"))',
+        '        self.language_box = QComboBox()',
+        '        for code, name in i18n.LANGUAGES.items():',
+        '            self.language_box.addItem(name, code)',
+        '        self.language_box.setCurrentIndex(max(0, self.language_box.findData(ctx.app.language)))',
+        '        self.language_box.currentIndexChanged.connect(self.on_language)',
+        '        lang_row.addWidget(self.language_box)',
+        '        lang_row.addStretch(1)',
+        '        behavior.body.addLayout(lang_row)',
+        '        folder = button("Open data folder")',
+        '        folder.clicked.connect(self.open_folder)',
+        '        behavior.body.addWidget(folder, 0, Qt.AlignLeft)',
+        '        layout.addWidget(behavior)',
+        '',
+        '        auth = Section("Microsoft sign-in", "Application (client) ID of your Azure app registration. It is public, not a secret.")',
+        '        self.client_id = QLineEdit(ctx.app.ms_client_id)',
+        '        self.client_id.setPlaceholderText("00000000-0000-0000-0000-000000000000")',
+        '        auth.body.addWidget(self.client_id)',
+        '        layout.addWidget(auth)',
+        '',
+        '        save = button("Save changes", "primary")',
+        '        save.clicked.connect(self.save)',
+        '        layout.addWidget(save, 0, Qt.AlignLeft)',
+        '        layout.addWidget(label(f"Spark Launcher {__version__}", "muted"))',
+        '        layout.addStretch(1)',
+        '        outer = QVBoxLayout(self)',
+        '        outer.setContentsMargins(0, 0, 0, 0)',
+        '        outer.addWidget(scroll_page(inner))',
+        '',
+        '    def show_accent(self) -> None:',
+        '        color = self.accent_value if theme.valid_color(self.accent_value) else theme.PRESETS[self.preset_box.currentData()]["ACCENT"]',
+        '        self.accent_btn.setText(QColor(color).name().upper())',
+        '        self.accent_btn.setStyleSheet(f"background: {color}; border: 1px solid {color}; color: {\'#08130d\' if QColor(color).lightness() > 150 else \'white\'};")',
+        '',
+        '    def on_language(self, index: int) -> None:',
+        '        code = self.language_box.itemData(index)',
+        '        if code and code != self.ctx.app.language:',
+        '            QTimer.singleShot(0, lambda: self.ctx.set_language(code))',
+        '',
+        '    def pick_accent(self) -> None:',
+        '        current = QColor(self.accent_value if theme.valid_color(self.accent_value) else theme.ACCENT)',
+        '        chosen = QColorDialog.getColor(current, self, "Accent colour")',
+        '        if chosen.isValid():',
+        '            self.accent_value = chosen.name()',
+        '            self.show_accent()',
+        '',
+        '    def reset_accent(self) -> None:',
+        '        self.accent_value = ""',
+        '        self.show_accent()',
+        '',
+        '    def pick_background(self) -> None:',
+        '        path, _ = QFileDialog.getOpenFileName(self, "Choose a background image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")',
+        '        if path:',
+        '            self.bg_path = path',
+        '            self.scene_box.setCurrentIndex(self.scene_box.findData("custom"))',
+        '',
+        '    def on_ram(self, value: int) -> None:',
+        '        self.ram_label.setText(f"{value * 256 / 1024:.2g} GB" if value * 256 % 1024 == 0 else f"{value * 256} MB")',
+        '',
+        '    def on_preset(self) -> None:',
+        '        self.custom.setVisible(self.preset.currentData() == "custom")',
+        '',
+        '    def browse_java(self) -> None:',
+        '        path, _ = QFileDialog.getOpenFileName(self, "Select java executable")',
+        '        if path:',
+        '            self.java_path.setText(path)',
+        '',
+        '    def test_java(self) -> None:',
+        '        path = self.java_path.text().strip()',
+        '',
+        '        def done(version) -> None:',
+        '            if version is None:',
+        '                self.ctx.message("That Java could not be started", "error")',
+        '            else:',
+        '                self.ctx.message(trf("Java {version} works", version=version), "ok")',
+        '',
+        '        workers.run(java.probe, path, on_result=done)',
+        '',
+        '    def open_folder(self) -> None:',
+        '        from PySide6.QtCore import QUrl',
+        '        from PySide6.QtGui import QDesktopServices',
+        '',
+        '        QDesktopServices.openUrl(QUrl.fromLocalFile(str(paths.data_dir())))',
+        '',
+        '    def save(self) -> None:',
+        '        s = self.ctx.settings',
+        '        s.default_ram_mb = self.ram.value() * 256',
+        '        s.jvm_preset = self.preset.currentData()',
+        '        s.custom_jvm_args = self.custom.text().strip()',
+        '        s.java_path = self.java_path.text().strip()',
+        '        s.close_on_launch = self.close_on_launch.isChecked()',
+        '        s.demo_mode = self.demo_mode.isChecked()',
+        '        self.ctx.app.ms_client_id = self.client_id.text().strip()',
+        '        self.ctx.save_app()',
+        '        before = (s.theme_preset, s.accent, s.scene, s.custom_background, s.instance_art)',
+        '        s.theme_preset = self.preset_box.currentData()',
+        '        s.accent = self.accent_value',
+        '        s.scene = self.scene_box.currentData()',
+        '        s.custom_background = self.bg_path',
+        '        s.instance_art = self.instance_art.isChecked()',
+        '        self.ctx.save_settings()',
+        '        self.ctx.message("Settings saved", "ok")',
+        '        if before != (s.theme_preset, s.accent, s.scene, s.custom_background, s.instance_art):',
+        '            QTimer.singleShot(0, self.ctx.apply_theme)',
+    ])),
+    'spark_launcher.ui.pages.worlds': (False, "\n".join([
+        'from pathlib import Path',
+        'from typing import List, Optional',
+        '',
+        'from PySide6.QtCore import QSize, QUrl, Qt',
+        'from PySide6.QtGui import QDesktopServices, QIcon, QPixmap',
+        'from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QVBoxLayout, QWidget',
+        '',
+        'from spark_launcher.core import instances, worlds',
+        'from spark_launcher.core.i18n import tr, trf',
+        'from spark_launcher.ui import icons, workers',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.dialogs import WorldDeleteDialog, WorldEditDialog, WorldRenameDialog',
+        'from spark_launcher.ui.pages.common import ago',
+        'from spark_launcher.ui.widgets import button, label',
+        '',
+        'def mode_text(world: worlds.World) -> str:',
+        '    if world.mode is None or not 0 <= world.mode < len(worlds.MODE_LABELS):',
+        '        return ""',
+        '    text = tr(worlds.MODE_LABELS[world.mode])',
+        '    if world.hardcore:',
+        '        text = "%s (%s)" % (text, tr("Hardcore"))',
+        '    return text',
+        '',
+        '',
+        'def difficulty_text(world: worlds.World) -> str:',
+        '    if world.difficulty is None or not 0 <= world.difficulty < len(worlds.DIFFICULTY_LABELS):',
+        '        return ""',
+        '    return tr(worlds.DIFFICULTY_LABELS[world.difficulty])',
+        '',
+        '',
+        'def world_summary(world: worlds.World) -> str:',
+        '    if not world.readable:',
+        '        parts = [tr("Could not read this world")]',
+        '        if world.size:',
+        '            parts.append(worlds.human_bytes(world.size))',
+        '        return "  ·  ".join(parts)',
+        '    parts = []',
+        '    mode = mode_text(world)',
+        '    if mode:',
+        '        parts.append(mode)',
+        '    difficulty = difficulty_text(world)',
+        '    if difficulty:',
+        '        parts.append(difficulty)',
+        '    if world.size:',
+        '        parts.append(worlds.human_bytes(world.size))',
+        '    parts.append(ago(world.last_played))',
+        '    return "  ·  ".join(parts)',
+        '',
+        '',
+        'class WorldsTab(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.instance: Optional[instances.Instance] = None',
+        '        self.items: List[worlds.World] = []',
+        '        column = QVBoxLayout(self)',
+        '        column.setContentsMargins(0, 4, 0, 0)',
+        '        column.setSpacing(10)',
+        '        self.list = QListWidget()',
+        '        self.list.setIconSize(QSize(30, 30))',
+        '        self.list.setSpacing(2)',
+        '        self.list.setUniformItemSizes(True)',
+        '        self.list.setTextElideMode(Qt.ElideRight)',
+        '        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)',
+        '        self.list.currentRowChanged.connect(lambda _row: self.sync_buttons())',
+        '        self.list.itemDoubleClicked.connect(lambda _item: self.open_folder())',
+        '        column.addWidget(self.list, 1)',
+        '        self.empty = QWidget()',
+        '        empty_column = QVBoxLayout(self.empty)',
+        '        empty_column.setAlignment(Qt.AlignCenter)',
+        '        empty_column.setSpacing(8)',
+        '        empty_icon = QLabel()',
+        '        empty_icon.setPixmap(icons.pixmap("chest", 44))',
+        '        empty_icon.setAlignment(Qt.AlignCenter)',
+        '        empty_column.addWidget(empty_icon)',
+        '        empty_text = label("No worlds yet. Start this instance and create a world in the game.", "muted", wrap=True)',
+        '        empty_text.setAlignment(Qt.AlignCenter)',
+        '        empty_column.addWidget(empty_text)',
+        '        column.addWidget(self.empty, 1)',
+        '        first = QHBoxLayout()',
+        '        first.setSpacing(6)',
+        '        self.rename_button = button("Rename")',
+        '        self.rename_button.clicked.connect(self.rename)',
+        '        self.edit_button = button("Edit")',
+        '        self.edit_button.clicked.connect(self.edit)',
+        '        self.backup_button = button("Backup")',
+        '        self.backup_button.clicked.connect(self.backup)',
+        '        for widget in (self.rename_button, self.edit_button, self.backup_button):',
+        '            widget.setFixedHeight(30)',
+        '            first.addWidget(widget)',
+        '        column.addLayout(first)',
+        '        second = QHBoxLayout()',
+        '        second.setSpacing(6)',
+        '        self.copy_button = button("Duplicate")',
+        '        self.copy_button.clicked.connect(self.duplicate)',
+        '        self.folder_button = button("Folder")',
+        '        self.folder_button.clicked.connect(self.open_folder)',
+        '        self.delete_button = button("Delete", "danger")',
+        '        self.delete_button.clicked.connect(self.delete)',
+        '        for widget in (self.copy_button, self.folder_button, self.delete_button):',
+        '            widget.setFixedHeight(30)',
+        '            second.addWidget(widget)',
+        '        column.addLayout(second)',
+        '        self.summary = label("", "muted")',
+        '        column.addWidget(self.summary)',
+        '        self.sync_buttons()',
+        '',
+        '    def show_instance(self, instance: Optional[instances.Instance]) -> None:',
+        '        self.instance = instance',
+        '        self.reload()',
+        '',
+        '    def current(self) -> Optional[worlds.World]:',
+        '        row = self.list.currentRow()',
+        '        if 0 <= row < len(self.items):',
+        '            return self.items[row]',
+        '        return None',
+        '',
+        '    def running(self) -> bool:',
+        '        return self.instance is not None and self.instance.id in self.ctx.games',
+        '',
+        '    def reload(self, select: str = "") -> None:',
+        '        self.items = worlds.list_worlds(self.instance) if self.instance is not None else []',
+        '        self.render()',
+        '        if self.items:',
+        '            snapshot = list(self.items)',
+        '            workers.run(lambda: [worlds.folder_size(w.path) for w in snapshot], on_result=self.apply_sizes,',
+        '                        on_error=lambda _exc: None)',
+        '        if select:',
+        '            for row, world in enumerate(self.items):',
+        '                if world.folder == select:',
+        '                    self.list.setCurrentRow(row)',
+        '                    break',
+        '',
+        '    def render(self) -> None:',
+        '        keep = self.current()',
+        '        keep_folder = keep.folder if keep else ""',
+        '        self.list.blockSignals(True)',
+        '        self.list.clear()',
+        '        for world in self.items:',
+        '            item = QListWidgetItem("%s\\n%s" % (world.name, world_summary(world)))',
+        '            item.setIcon(self.world_icon(world))',
+        '            item.setToolTip(world.folder)',
+        '            self.list.addItem(item)',
+        '        self.list.blockSignals(False)',
+        '        has_items = bool(self.items)',
+        '        self.list.setVisible(has_items)',
+        '        self.empty.setVisible(not has_items)',
+        '        if has_items:',
+        '            row = next((index for index, world in enumerate(self.items) if world.folder == keep_folder), 0)',
+        '            self.list.setCurrentRow(row)',
+        '        total = sum(world.size for world in self.items)',
+        '        if has_items:',
+        '            self.summary.setText(trf("{n} worlds", n=len(self.items)) + "  ·  " + worlds.human_bytes(total))',
+        '        else:',
+        '            self.summary.setText("")',
+        '        self.sync_buttons()',
+        '',
+        '    def world_icon(self, world: worlds.World) -> QIcon:',
+        '        if world.icon is not None:',
+        '            pixmap = QPixmap(str(world.icon))',
+        '            if not pixmap.isNull():',
+        '                return QIcon(pixmap)',
+        '        return icons.icon("grass", 34)',
+        '',
+        '    def apply_sizes(self, sizes) -> None:',
+        '        if len(sizes) != len(self.items):',
+        '            return',
+        '        for world, size in zip(self.items, sizes):',
+        '            world.size = size',
+        '        row = self.list.currentRow()',
+        '        self.render()',
+        '        self.list.setCurrentRow(row)',
+        '',
+        '    def sync_buttons(self) -> None:',
+        '        world = self.current()',
+        '        enabled = world is not None and not self.running()',
+        '        editable = enabled and world is not None and world.readable',
+        '        for widget in (self.backup_button, self.copy_button, self.folder_button, self.delete_button):',
+        '            widget.setEnabled(enabled)',
+        '        for widget in (self.rename_button, self.edit_button):',
+        '            widget.setEnabled(editable)',
+        '',
+        '    def guard(self) -> bool:',
+        '        if self.running():',
+        '            self.ctx.message("Stop the game before changing worlds", "error")',
+        '            return False',
+        '        return self.current() is not None',
+        '',
+        '    def rename(self) -> None:',
+        '        world = self.current()',
+        '        if world is None or not self.guard():',
+        '            return',
+        '        dialog = WorldRenameDialog(self.window(), world)',
+        '        if dialog.exec() != WorldRenameDialog.Accepted:',
+        '            return',
+        '        name = dialog.value()',
+        '        try:',
+        '            path = worlds.rename(world.path, name)',
+        '        except (OSError, ValueError, worlds.NbtError) as exc:',
+        '            self.ctx.message(str(exc) if isinstance(exc, ValueError) else "Could not change that world", "error")',
+        '            return',
+        '        self.reload(select=path.name)',
+        '        self.ctx.instances_changed.emit()',
+        '        self.ctx.message("World renamed", "ok")',
+        '',
+        '    def edit(self) -> None:',
+        '        world = self.current()',
+        '        if world is None or not self.guard():',
+        '            return',
+        '        dialog = WorldEditDialog(self.window(), world)',
+        '        if dialog.exec() != WorldEditDialog.Accepted:',
+        '            return',
+        '        values = dialog.values()',
+        '        try:',
+        '            worlds.edit(world.path, **values)',
+        '        except (OSError, ValueError, worlds.NbtError):',
+        '            self.ctx.message("Could not change that world", "error")',
+        '            return',
+        '        self.reload(select=world.folder)',
+        '        self.ctx.message("World updated", "ok")',
+        '',
+        '    def backup(self) -> None:',
+        '        world = self.current()',
+        '        if world is None or not self.guard() or self.instance is None:',
+        '            return',
+        '        instance = self.instance',
+        '        self.backup_button.setEnabled(False)',
+        '        self.ctx.message(trf("Backing up {name}", name=world.name), "info")',
+        '',
+        '        def done(path):',
+        '            self.sync_buttons()',
+        '            self.ctx.message(trf("Backup saved to {path}", path=str(path)), "ok")',
+        '',
+        '        def failed(exc):',
+        '            self.sync_buttons()',
+        '            self.ctx.report_error(exc)',
+        '',
+        '        workers.run(worlds.backup, instance, world.path, on_result=done, on_error=failed, on_progress=self.ctx.progress)',
+        '',
+        '    def duplicate(self) -> None:',
+        '        world = self.current()',
+        '        if world is None or not self.guard() or self.instance is None:',
+        '            return',
+        '        instance = self.instance',
+        '        source = world.path',
+        '        self.ctx.message(trf("Copying {name}", name=world.name), "info")',
+        '',
+        '        def done(path):',
+        '            self.reload(select=Path(path).name)',
+        '            self.ctx.message("World duplicated", "ok")',
+        '',
+        '        workers.run(worlds.duplicate, instance, source, on_result=done, on_error=self.ctx.report_error)',
+        '',
+        '    def delete(self) -> None:',
+        '        world = self.current()',
+        '        if world is None or not self.guard() or self.instance is None:',
+        '            return',
+        '        instance = self.instance',
+        '        if WorldDeleteDialog(self.window(), world, worlds.trash_dir(instance)).exec() != WorldDeleteDialog.Accepted:',
+        '            return',
+        '        try:',
+        '            target = worlds.delete(instance, world.path)',
+        '        except OSError:',
+        '            self.ctx.message("Could not change that world", "error")',
+        '            return',
+        '        self.reload()',
+        '        self.ctx.message(trf("Moved to the trash folder: {path}", path=str(target)), "ok")',
+        '',
+        '    def open_folder(self) -> None:',
+        '        world = self.current()',
+        '        if world is None:',
+        '            return',
+        '        QDesktopServices.openUrl(QUrl.fromLocalFile(str(world.path)))',
+    ])),
+    'spark_launcher.ui.scene': (False, "\n".join([
+        'import math',
+        'import random',
+        'from typing import Dict, Tuple',
+        '',
+        'from PySide6.QtCore import QPointF, QRectF, Qt',
+        '',
+        'from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap, QRadialGradient',
+        '',
+        'from spark_launcher.ui import voxel',
+        '',
+        'SCENES = {',
+        '    "forest": "Blocky forest",',
+        '    "desert": "Blocky desert",',
+        '    "cave": "Blocky cave",',
+        '    "nether": "Blocky nether",',
+        '    "snow": "Blocky snow",',
+        '    "sea": "Blocky sea",',
+        '    "dusk": "Dusk ridge",',
+        '    "aurora": "Aurora",',
+        '    "nebula": "Nebula",',
+        '    "ocean": "Ocean glow",',
+        '}',
+        '',
+        '_cache: Dict[Tuple, QPixmap] = {}',
+        '',
+        '',
+        'def _mix(a: QColor, b: QColor, t: float) -> QColor:',
+        '    return QColor(int(a.red() + (b.red() - a.red()) * t), int(a.green() + (b.green() - a.green()) * t),',
+        '                  int(a.blue() + (b.blue() - a.blue()) * t))',
+        '',
+        '',
+        'def _ridge(rect: QRectF, rng: random.Random, base: float, amp: float) -> QPainterPath:',
+        '    waves = [(rng.uniform(0.8, 2.2), rng.uniform(0, 6.28), amp), (rng.uniform(2.5, 5.0), rng.uniform(0, 6.28), amp * 0.45),',
+        '             (rng.uniform(6.0, 11.0), rng.uniform(0, 6.28), amp * 0.18)]',
+        '    path = QPainterPath()',
+        '    path.moveTo(rect.left(), rect.bottom())',
+        '    steps = 90',
+        '    for i in range(steps + 1):',
+        '        x = rect.left() + rect.width() * i / steps',
+        '        u = i / steps * math.pi * 2',
+        '        y = rect.top() + rect.height() * base',
+        '        for freq, phase, a in waves:',
+        '            y -= a * rect.height() * (0.5 + 0.5 * math.sin(u * freq + phase))',
+        '        path.lineTo(x, y)',
+        '    path.lineTo(rect.right(), rect.bottom())',
+        '    path.closeSubpath()',
+        '    return path',
+        '',
+        '',
+        'def _stars(painter: QPainter, rect: QRectF, rng: random.Random, count: int, limit: float) -> None:',
+        '    painter.setPen(Qt.NoPen)',
+        '    for _ in range(count):',
+        '        x = rng.uniform(0, rect.width())',
+        '        y = rng.uniform(0, rect.height() * limit)',
+        '        size = rng.choice((1.0, 1.0, 1.4, 2.0))',
+        '        painter.setBrush(QColor(255, 255, 255, rng.randint(60, 190)))',
+        '        painter.drawEllipse(QPointF(x, y), size / 2, size / 2)',
+        '',
+        '',
+        'def _glow(painter: QPainter, center: QPointF, radius: float, color: QColor, alpha: int) -> None:',
+        '    gradient = QRadialGradient(center, radius)',
+        '    inner = QColor(color)',
+        '    inner.setAlpha(alpha)',
+        '    outer = QColor(color)',
+        '    outer.setAlpha(0)',
+        '    gradient.setColorAt(0.0, inner)',
+        '    gradient.setColorAt(1.0, outer)',
+        '    painter.setPen(Qt.NoPen)',
+        '    painter.setBrush(gradient)',
+        '    painter.drawEllipse(center, radius, radius)',
+        '',
+        '',
+        'def paint(painter: QPainter, rect: QRectF, kind: str, seed: str, accent: str, base: str, hue_shift: float = 0.0) -> None:',
+        '    if kind in voxel.KINDS:',
+        '        voxel.paint(painter, rect, kind, seed)',
+        '        return',
+        '    rng = random.Random(seed + kind)',
+        '    accent_c = QColor(accent)',
+        '    if hue_shift:',
+        '        h, s, l, _ = accent_c.getHsl()',
+        '        accent_c = QColor.fromHsl(int((h + hue_shift) % 360), max(s, 150), min(max(l, 90), 140))',
+        '    base_c = QColor(base)',
+        '    top = _mix(base_c, accent_c, 0.10)',
+        '    mid = _mix(base_c, accent_c, 0.42)',
+        '    low = _mix(base_c, accent_c, 0.78)',
+        '    painter.setRenderHint(QPainter.Antialiasing)',
+        '    sky = QLinearGradient(rect.topLeft(), rect.bottomLeft())',
+        '    sky.setColorAt(0.0, top)',
+        '    sky.setColorAt(0.62, mid)',
+        '    sky.setColorAt(1.0, low)',
+        '    painter.fillRect(rect, sky)',
+        '    if kind == "nebula":',
+        '        for i in range(5):',
+        '            tone = _mix(accent_c, QColor(120 + i * 20, 80, 220), 0.5 if i % 2 else 0.2)',
+        '            _glow(painter, QPointF(rng.uniform(0, rect.width()), rng.uniform(0, rect.height() * 0.8)),',
+        '                  rng.uniform(0.25, 0.55) * rect.width(), tone, 85)',
+        '        _stars(painter, rect, rng, int(rect.width() / 5), 1.0)',
+        '        painter.fillRect(rect, QColor(0, 0, 0, 40))',
+        '        return',
+        '    if kind == "aurora":',
+        '        _stars(painter, rect, rng, int(rect.width() / 7), 0.7)',
+        '        for i in range(3):',
+        '            tone = _mix(accent_c, QColor(60, 255, 190), 0.35 + i * 0.25)',
+        '            band = QPainterPath()',
+        '            y0 = rect.height() * (0.22 + 0.1 * i)',
+        '            band.moveTo(0, y0)',
+        '            phase = rng.uniform(0, 6.28)',
+        '            for k in range(0, 41):',
+        '                x = rect.width() * k / 40',
+        '                band.lineTo(x, y0 + math.sin(k / 40 * math.pi * 3 + phase) * rect.height() * 0.07)',
+        '            band.lineTo(rect.width(), y0 + rect.height() * 0.22)',
+        '            band.lineTo(0, y0 + rect.height() * 0.22)',
+        '            band.closeSubpath()',
+        '            fill = QLinearGradient(0, y0 - rect.height() * 0.08, 0, y0 + rect.height() * 0.24)',
+        '            strong = QColor(tone)',
+        '            strong.setAlpha(120)',
+        '            faint = QColor(tone)',
+        '            faint.setAlpha(0)',
+        '            fill.setColorAt(0.0, strong)',
+        '            fill.setColorAt(1.0, faint)',
+        '            painter.setPen(Qt.NoPen)',
+        '            painter.setBrush(fill)',
+        '            painter.drawPath(band)',
+        '    if kind == "ocean":',
+        '        horizon = rect.height() * 0.62',
+        '        _glow(painter, QPointF(rect.width() * rng.uniform(0.55, 0.8), horizon), rect.width() * 0.35, QColor(255, 230, 190), 150)',
+        '        sea = QLinearGradient(0, horizon, 0, rect.height())',
+        '        sea.setColorAt(0.0, _mix(base_c, accent_c, 0.55))',
+        '        sea.setColorAt(1.0, _mix(base_c, accent_c, 0.1))',
+        '        painter.fillRect(QRectF(0, horizon, rect.width(), rect.height() - horizon), sea)',
+        '        painter.setPen(Qt.NoPen)',
+        '        for i in range(14):',
+        '            width = rect.width() * rng.uniform(0.04, 0.18)',
+        '            y = horizon + (rect.height() - horizon) * (i / 14) ** 1.4',
+        '            painter.setBrush(QColor(255, 255, 255, int(70 * (1 - i / 16))))',
+        '            painter.drawRoundedRect(QRectF(rect.width() * rng.uniform(0.2, 0.9) - width / 2, y, width, 2), 1, 1)',
+        '        painter.setBrush(_mix(base_c, QColor(0, 0, 0), 0.5))',
+        '        painter.drawPath(_ridge(rect, rng, 0.62, 0.05))',
+        '        return',
+        '    if kind == "dusk":',
+        '        _stars(painter, rect, rng, int(rect.width() / 9), 0.5)',
+        '        _glow(painter, QPointF(rect.width() * rng.uniform(0.6, 0.85), rect.height() * 0.38), rect.width() * 0.28, QColor(255, 214, 170), 190)',
+        '    layers = 4',
+        '    painter.setPen(Qt.NoPen)',
+        '    for i in range(layers):',
+        '        t = i / (layers - 1)',
+        '        color = _mix(_mix(base_c, accent_c, 0.45 - 0.3 * t), QColor(4, 5, 9), 0.2 + 0.65 * t)',
+        '        painter.setBrush(color)',
+        '        painter.drawPath(_ridge(rect, rng, 0.58 + 0.12 * i, 0.14 - 0.02 * i))',
+        '',
+        '',
+        'def render(kind: str, width: int, height: int, seed: str, accent: str, base: str, hue_shift: float = 0.0) -> QPixmap:',
+        '    width, height = max(2, int(width)), max(2, int(height))',
+        '    key = (kind, width // 4, height // 4, seed, accent, base, hue_shift)',
+        '    cached = _cache.get(key)',
+        '    if cached is not None:',
+        '        return cached',
+        '    image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)',
+        '    image.fill(Qt.transparent)',
+        '    painter = QPainter(image)',
+        '    paint(painter, QRectF(0, 0, width, height), kind, seed, accent, base, hue_shift)',
+        '    painter.end()',
+        '    pixmap = QPixmap.fromImage(image)',
+        '    if len(_cache) > 40:',
+        '        _cache.clear()',
+        '    _cache[key] = pixmap',
+        '    return pixmap',
+    ])),
+    'spark_launcher.ui.theme': (False, "\n".join([
+        'from PySide6.QtGui import QColor',
+        '',
+        'PRESETS = {',
+        '    "midnight": {"label": "Midnight", "BG": "#090B10", "SURFACE": "#10131A", "SURFACE_2": "#161A23", "SURFACE_3": "#1D222D",',
+        '                 "BORDER": "#242A38", "TEXT": "#E9EDF5", "MUTED": "#8B94A8", "ACCENT": "#7C5CFF", "ACCENT_2": "#22D3EE"},',
+        '    "obsidian": {"label": "Obsidian", "BG": "#0A0A0B", "SURFACE": "#121214", "SURFACE_2": "#19191C", "SURFACE_3": "#212125",',
+        '                 "BORDER": "#2A2A30", "TEXT": "#EDEDF0", "MUTED": "#8E8E99", "ACCENT": "#34D399", "ACCENT_2": "#A3E635"},',
+        '    "ember": {"label": "Ember", "BG": "#0E0A09", "SURFACE": "#17110F", "SURFACE_2": "#1F1815", "SURFACE_3": "#29201C",',
+        '              "BORDER": "#352A25", "TEXT": "#F4ECE8", "MUTED": "#A0928A", "ACCENT": "#FB7C3C", "ACCENT_2": "#FACC15"},',
+        '    "ocean": {"label": "Ocean", "BG": "#070D12", "SURFACE": "#0D161D", "SURFACE_2": "#121E27", "SURFACE_3": "#192834",',
+        '              "BORDER": "#203242", "TEXT": "#E6F0F7", "MUTED": "#84A0B3", "ACCENT": "#38BDF8", "ACCENT_2": "#2DD4BF"},',
+        '    "rose": {"label": "Rose", "BG": "#0E080C", "SURFACE": "#170F14", "SURFACE_2": "#1F151C", "SURFACE_3": "#291C25",',
+        '             "BORDER": "#37242F", "TEXT": "#F6EBF1", "MUTED": "#A68C9A", "ACCENT": "#F472B6", "ACCENT_2": "#C084FC"},',
+        '}',
+        '',
+        'BG = SURFACE = SURFACE_2 = SURFACE_3 = BORDER = TEXT = MUTED = ACCENT = ACCENT_HI = ACCENT_2 = ""',
+        'OK = "#34D399"',
+        'WARN = "#FBBF24"',
+        'DANGER = "#F87171"',
+        'FONT = \'"Segoe UI Variable Display", "Segoe UI", "Inter", "Noto Sans", sans-serif\'',
+        '',
+        '',
+        'def valid_color(value: str) -> bool:',
+        '    return bool(value) and QColor(value).isValid()',
+        '',
+        '',
+        'def apply(preset: str, accent: str = "") -> None:',
+        '    data = PRESETS.get(preset, PRESETS["midnight"])',
+        '    names = ("BG", "SURFACE", "SURFACE_2", "SURFACE_3", "BORDER", "TEXT", "MUTED", "ACCENT", "ACCENT_2")',
+        '    state = globals()',
+        '    for name in names:',
+        '        state[name] = data[name]',
+        '    if valid_color(accent):',
+        '        state["ACCENT"] = QColor(accent).name()',
+        '    state["ACCENT_HI"] = QColor(state["ACCENT"]).lighter(118).name()',
+        '',
+        '',
+        'def accent_text() -> str:',
+        '    color = QColor(ACCENT)',
+        '    return "#08130d" if color.lightness() > 150 else "white"',
+        '',
+        '',
+        'def qss() -> str:',
+        '    on_accent = accent_text()',
+        '    return f"""',
+        '* {{ font-family: {FONT}; font-size: 13px; color: {TEXT}; outline: 0; }}',
+        'QMainWindow, QDialog {{ background: {BG}; border: none; }}',
+        'QStackedWidget, QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}',
+        'QLabel {{ background: transparent; }}',
+        'QLabel#h1 {{ font-size: 28px; font-weight: 700; }}',
+        'QLabel#h2 {{ font-size: 18px; font-weight: 650; }}',
+        'QLabel#h3 {{ font-size: 14px; font-weight: 600; }}',
+        'QLabel#muted {{ color: {MUTED}; }}',
+        'QLabel#tag {{ background: {SURFACE_3}; color: {MUTED}; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; }}',
+        'QFrame#card {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 16px; }}',
+        'QFrame#card:hover {{ border: 1px solid {ACCENT}; }}',
+        'QFrame#panel {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 16px; }}',
+        'QFrame#topbar {{ background: rgba(9, 11, 16, 0.55); border: none; border-bottom: 1px solid {BORDER}; }}',
+        'QFrame#statusbar {{ background: {SURFACE}; border: none; border-top: 1px solid {BORDER}; }}',
+        'QFrame#chip {{ background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 20px; }}',
+        'QFrame#chip:hover {{ border-color: {ACCENT}; }}',
+        'QPushButton {{ background: {SURFACE_3}; border: 1px solid {BORDER}; border-radius: 10px; padding: 8px 16px; font-weight: 600; }}',
+        'QPushButton:hover {{ background: {SURFACE_2}; border-color: {ACCENT}; }}',
+        'QPushButton:pressed {{ background: {SURFACE_2}; }}',
+        'QPushButton:disabled {{ color: #566074; background: {SURFACE_2}; border-color: {BORDER}; }}',
+        'QPushButton[variant="primary"] {{ background: {ACCENT}; border: 1px solid {ACCENT}; color: {on_accent}; }}',
+        'QPushButton[variant="primary"]:hover {{ background: {ACCENT_HI}; border-color: {ACCENT_HI}; }}',
+        'QPushButton[variant="primary"]:disabled {{ background: {SURFACE_3}; border-color: {SURFACE_3}; color: #6d7588; }}',
+        'QPushButton[variant="play"] {{ background: {OK}; border: 1px solid {OK}; color: #04210f; font-size: 15px; font-weight: 800; padding: 12px 34px; border-radius: 12px; }}',
+        'QPushButton[variant="play"]:hover {{ background: #4ade9f; border-color: #4ade9f; }}',
+        'QPushButton[variant="play"]:disabled {{ background: #1f5a44; border-color: #1f5a44; color: #6fa58f; }}',
+        'QPushButton[variant="ghost"] {{ background: transparent; border: 1px solid transparent; color: {MUTED}; }}',
+        'QPushButton[variant="ghost"]:hover {{ color: {TEXT}; background: {SURFACE_2}; border-color: transparent; }}',
+        'QPushButton[variant="danger"] {{ background: transparent; border: 1px solid #4a2a30; color: {DANGER}; }}',
+        'QPushButton[variant="danger"]:hover {{ background: #2a171b; border-color: #6a3540; }}',
+        'QPushButton[variant="danger"]:disabled {{ background: transparent; border-color: {BORDER}; color: #6d7588; }}',
+        'QPushButton[nav="true"] {{ background: transparent; border: none; color: {MUTED}; padding: 10px 18px; border-radius: 10px; font-size: 14px; font-weight: 600; }}',
+        'QPushButton[nav="true"]:hover {{ color: {TEXT}; background: {SURFACE_2}; }}',
+        'QPushButton[nav="true"][active="true"] {{ color: white; background: {SURFACE_3}; }}',
+        'QPushButton[seg="true"] {{ background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 9px; padding: 6px 14px; color: {MUTED}; }}',
+        'QPushButton[seg="true"][active="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: {on_accent}; }}',
+        'QLineEdit, QPlainTextEdit, QSpinBox, QTextEdit {{ background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 10px; padding: 9px 12px; selection-background-color: {ACCENT}; }}',
+        'QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus {{ border: 1px solid {ACCENT}; }}',
+        'QComboBox {{ background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 10px; padding: 8px 12px; min-height: 18px; }}',
+        'QComboBox:hover {{ border-color: {ACCENT}; }}',
+        'QComboBox::drop-down {{ border: none; width: 26px; }}',
+        'QComboBox QAbstractItemView {{ background: {SURFACE_2}; border: 1px solid {BORDER}; selection-background-color: {ACCENT}; padding: 4px; }}',
+        'QCheckBox {{ spacing: 10px; }}',
+        'QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 5px; border: 1px solid #3a4258; background: {SURFACE_2}; }}',
+        'QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}',
+        'QSlider::groove:horizontal {{ height: 6px; background: {SURFACE_3}; border-radius: 3px; }}',
+        'QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 3px; }}',
+        'QSlider::handle:horizontal {{ width: 18px; height: 18px; margin: -6px 0; border-radius: 9px; background: white; }}',
+        'QProgressBar {{ background: {SURFACE_3}; border: none; border-radius: 4px; height: 8px; text-align: center; color: transparent; }}',
+        'QProgressBar::chunk {{ border-radius: 4px; background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {ACCENT}, stop:1 {ACCENT_2}); }}',
+        'QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}',
+        'QScrollBar::handle:vertical {{ background: #2b3243; border-radius: 4px; min-height: 36px; }}',
+        'QScrollBar::handle:vertical:hover {{ background: #3a4358; }}',
+        'QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}',
+        'QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}',
+        'QScrollBar::handle:horizontal {{ background: #2b3243; border-radius: 4px; min-width: 36px; }}',
+        'QListWidget {{ background: transparent; border: none; }}',
+        'QListWidget::item {{ padding: 10px 12px; border-radius: 10px; margin: 2px 0; }}',
+        'QListWidget::item:selected {{ background: {SURFACE_3}; }}',
+        'QListWidget::item:hover {{ background: {SURFACE_2}; }}',
+        'QToolTip {{ background: {SURFACE_3}; color: {TEXT}; border: 1px solid {BORDER}; padding: 6px 8px; }}',
+        'QMenu {{ background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 10px; padding: 6px; }}',
+        'QMenu::item {{ padding: 8px 18px; border-radius: 6px; }}',
+        'QMenu::item:selected {{ background: {SURFACE_3}; }}',
+        '"""',
+        '',
+        '',
+        'apply("midnight")',
+    ])),
+    'spark_launcher.ui.translate': (False, "\n".join([
+        'from PySide6.QtWidgets import QAbstractButton, QComboBox, QLineEdit',
+        '',
+        'from spark_launcher.core.i18n import tr',
+        '',
+        '',
+        'def install() -> None:',
+        '    from PySide6.QtWidgets import QLabel, QPushButton',
+        '',
+        '    label_set = QLabel.setText',
+        '    button_set = QPushButton.setText',
+        '',
+        '    def label_text(self, text):',
+        '        label_set(self, tr(text) if isinstance(text, str) else text)',
+        '',
+        '    def button_text(self, text):',
+        '        button_set(self, tr(text) if isinstance(text, str) else text)',
+        '',
+        '    QLabel.setText = label_text',
+        '    QPushButton.setText = button_text',
+        '',
+        '',
+        'def apply(root) -> None:',
+        '    for widget in root.findChildren(QAbstractButton):',
+        '        text = widget.text()',
+        '        if text and tr(text) != text:',
+        '            widget.setText(tr(text))',
+        '    for widget in root.findChildren(QLineEdit):',
+        '        text = widget.placeholderText()',
+        '        if text and tr(text) != text:',
+        '            widget.setPlaceholderText(tr(text))',
+        '    for widget in root.findChildren(QComboBox):',
+        '        for index in range(widget.count()):',
+        '            text = widget.itemText(index)',
+        '            if tr(text) != text:',
+        '                widget.setItemText(index, tr(text))',
+    ])),
+    'spark_launcher.ui.voxel': (False, "\n".join([
+        'import math',
+        'import random',
+        '',
+        'from PySide6.QtCore import QRectF, Qt',
+        'from PySide6.QtGui import QColor, QPainter, QRadialGradient',
+        '',
+        'KINDS = {',
+        '    "forest": "Blocky forest",',
+        '    "desert": "Blocky desert",',
+        '    "cave": "Blocky cave",',
+        '    "nether": "Blocky nether",',
+        '    "snow": "Blocky snow",',
+        '    "sea": "Blocky sea",',
+        '}',
+        '',
+        'LOADER_KIND = {"vanilla": "forest", "fabric": "sea", "forge": "nether", "neoforge": "cave", "quilt": "snow"}',
+        '',
+        '',
+        'def _c(value: str) -> QColor:',
+        '    return QColor(value)',
+        '',
+        '',
+        'def _jitter(color: QColor, rng: random.Random, amount: int = 14) -> QColor:',
+        '    d = rng.randint(-amount, amount)',
+        '    return QColor(max(0, min(255, color.red() + d)), max(0, min(255, color.green() + d)), max(0, min(255, color.blue() + d)))',
+        '',
+        '',
+        'def _lerp(a: QColor, b: QColor, t: float) -> QColor:',
+        '    return QColor(int(a.red() + (b.red() - a.red()) * t), int(a.green() + (b.green() - a.green()) * t),',
+        '                  int(a.blue() + (b.blue() - a.blue()) * t))',
+        '',
+        '',
+        'class Grid:',
+        '    def __init__(self, painter: QPainter, rect: QRectF, rng: random.Random, cell: int):',
+        '        self.p = painter',
+        '        self.rect = rect',
+        '        self.rng = rng',
+        '        self.c = cell',
+        '        self.cols = int(rect.width() // cell) + 2',
+        '        self.rows = int(rect.height() // cell) + 2',
+        '        self.p.setPen(Qt.NoPen)',
+        '',
+        '    def block(self, x: int, y: int, color: QColor, w: int = 1, h: int = 1, jitter: int = 0) -> None:',
+        '        if jitter:',
+        '            color = _jitter(color, self.rng, jitter)',
+        '        self.p.fillRect(int(self.rect.left() + x * self.c), int(self.rect.top() + y * self.c), w * self.c + 1, h * self.c + 1, color)',
+        '',
+        '    def sky(self, top: str, bottom: str, limit: float = 1.0) -> None:',
+        '        a, b = _c(top), _c(bottom)',
+        '        for y in range(self.rows):',
+        '            t = min(1.0, y / max(1, self.rows * limit))',
+        '            self.block(0, y, _lerp(a, b, t), self.cols, 1)',
+        '',
+        '    def heights(self, base: float, amp: float, smooth: int = 6) -> list:',
+        '        points = [self.rng.uniform(-1, 1) for _ in range(self.cols // smooth + 3)]',
+        '        result = []',
+        '        for x in range(self.cols):',
+        '            i, f = divmod(x, smooth)',
+        '            t = f / smooth',
+        '            t = t * t * (3 - 2 * t)',
+        '            v = points[i] * (1 - t) + points[i + 1] * t',
+        '            result.append(int(self.rows * base + v * amp))',
+        '        return result',
+        '',
+        '    def glow(self, x: float, y: float, radius: float, color: QColor, alpha: int) -> None:',
+        '        cx = self.rect.left() + x * self.c',
+        '        cy = self.rect.top() + y * self.c',
+        '        g = QRadialGradient(cx, cy, radius)',
+        '        inner = QColor(color)',
+        '        inner.setAlpha(alpha)',
+        '        outer = QColor(color)',
+        '        outer.setAlpha(0)',
+        '        g.setColorAt(0.0, inner)',
+        '        g.setColorAt(1.0, outer)',
+        '        self.p.setBrush(g)',
+        '        self.p.drawEllipse(int(cx - radius), int(cy - radius), int(radius * 2), int(radius * 2))',
+        '        self.p.setBrush(Qt.NoBrush)',
+        '',
+        '    def clouds(self, count: int, top: float, color: str = "#FFFFFF", alpha: int = 215) -> None:',
+        '        col = _c(color)',
+        '        col.setAlpha(alpha)',
+        '        for _ in range(count):',
+        '            x = self.rng.randint(-3, self.cols)',
+        '            y = int(self.rows * top) + self.rng.randint(0, max(1, int(self.rows * 0.14)))',
+        '            length = self.rng.randint(4, 9)',
+        '            self.block(x, y, col, length, 1)',
+        '            self.block(x + 1, y - 1, col, max(2, length - 3), 1)',
+        '            self.block(x + 2, y + 1, col, max(2, length - 4), 1)',
+        '',
+        '    def sun(self, x: float, y: float, size: int, color: str, halo: str) -> None:',
+        '        self.glow(x + size / 2, y + size / 2, self.c * size * 2.6, _c(halo), 110)',
+        '        self.block(int(x), int(y), _c(color), size, size)',
+        '',
+        '    def tree(self, x: int, ground: int, height: int, trunk: str, leaves: str) -> None:',
+        '        for i in range(height):',
+        '            self.block(x, ground - 1 - i, _c(trunk), 1, 1, 8)',
+        '        top = ground - height',
+        '        for dy, width in ((0, 3), (-1, 5), (-2, 5), (-3, 3)):',
+        '            for dx in range(-(width // 2), width // 2 + 1):',
+        '                self.block(x + dx, top + dy, _c(leaves), 1, 1, 18)',
+        '',
+        '    def spruce(self, x: int, ground: int, height: int) -> None:',
+        '        for i in range(2):',
+        '            self.block(x, ground - 1 - i, _c("#5B3A21"), 1, 1, 6)',
+        '        for level in range(height):',
+        '            width = 1 + (height - level) * 2 - 1',
+        '            y = ground - 3 - level',
+        '            for dx in range(-(width // 2), width // 2 + 1):',
+        '                self.block(x + dx, y, _c("#1F4D2E"), 1, 1, 12)',
+        '                if level % 2 == 0 and abs(dx) < width // 2:',
+        '                    self.block(x + dx, y - 1, _c("#F2F7FA"), 1, 1, 6) if self.rng.random() < 0.5 else None',
+        '',
+        '    def cactus(self, x: int, ground: int, height: int) -> None:',
+        '        for i in range(height):',
+        '            self.block(x, ground - 1 - i, _c("#3F8F3A"), 1, 1, 10)',
+        '        arm = max(1, height // 2)',
+        '        self.block(x - 1, ground - 1 - arm, _c("#3F8F3A"), 1, 1, 10)',
+        '        self.block(x - 1, ground - 2 - arm, _c("#3F8F3A"), 1, 1, 10)',
+        '',
+        '    def ore(self, x: int, y: int, color: str) -> None:',
+        '        self.block(x, y, _c(color))',
+        '        if self.rng.random() < 0.6:',
+        '            self.block(x + self.rng.choice((-1, 1)), y, _c(color))',
+        '',
+        '',
+        'def _terrain(g: Grid, heights: list, top: str, mid: str, deep: str, ores: tuple, jitter: int = 12) -> None:',
+        '    for x, h in enumerate(heights):',
+        '        g.block(x, h, _c(top), 1, 1, jitter)',
+        '        for y in range(h + 1, g.rows):',
+        '            depth = y - h',
+        '            color = mid if depth < 4 + (x * 7) % 3 else deep',
+        '            g.block(x, y, _c(color), 1, 1, jitter)',
+        '    for _ in range(int(g.cols * 0.5)):',
+        '        x = g.rng.randrange(g.cols)',
+        '        y = g.rng.randint(heights[x] + 6, g.rows) if heights[x] + 6 < g.rows else g.rows',
+        '        if y < g.rows:',
+        '            g.ore(x, y, g.rng.choice(ores))',
+        '',
+        '',
+        'def paint(painter: QPainter, rect: QRectF, kind: str, seed: str) -> None:',
+        '    painter.setRenderHint(QPainter.Antialiasing, False)',
+        '    rng = random.Random(f"{seed}:{kind}")',
+        '    cell = max(6, min(18, int(min(rect.height() / 20, rect.width() / 28))))',
+        '    g = Grid(painter, rect, rng, cell)',
+        '    painter.save()',
+        '    painter.setClipRect(rect)',
+        '    if kind == "desert":',
+        '        g.sky("#EFA85A", "#FCE8BE", 0.8)',
+        '        g.sun(g.cols * rng.uniform(0.6, 0.85), g.rows * 0.12, 4, "#FFF3B0", "#FFD27A")',
+        '        g.clouds(3, 0.12, "#FFF1D6", 170)',
+        '        far = g.heights(0.62, 2.2, 9)',
+        '        for x, h in enumerate(far):',
+        '            for y in range(h, g.rows):',
+        '                g.block(x, y, _c("#D9A55A"), 1, 1, 8)',
+        '        near = g.heights(0.74, 1.6, 7)',
+        '        _terrain(g, near, "#EBD38F", "#E2C57E", "#C9A862", ("#8A8A8A", "#D8AF3B"))',
+        '        for _ in range(max(2, g.cols // 14)):',
+        '            x = rng.randrange(2, g.cols - 1)',
+        '            g.cactus(x, near[x], rng.randint(3, 5))',
+        '    elif kind == "cave":',
+        '        g.sky("#17171D", "#26262E")',
+        '        for x in range(g.cols):',
+        '            for y in range(g.rows):',
+        '                g.block(x, y, _c("#34343C"), 1, 1, 10) if rng.random() < 0.9 else g.block(x, y, _c("#2A2A31"))',
+        '        ceiling = g.heights(0.14, 1.6, 5)',
+        '        for x, h in enumerate(ceiling):',
+        '            for y in range(0, h):',
+        '                g.block(x, y, _c("#4A4A52"), 1, 1, 10)',
+        '            if rng.random() < 0.35:',
+        '                for i in range(rng.randint(1, 3)):',
+        '                    g.block(x, h + i, _c("#55555E"), 1, 1, 8)',
+        '        floor = g.heights(0.78, 1.8, 6)',
+        '        _terrain(g, floor, "#6A6A72", "#5A5A62", "#4A4A52", ("#101010", "#C9A27E", "#3FD9D0", "#E0C040", "#B02020"))',
+        '        for _ in range(max(3, g.cols // 10)):',
+        '            x = rng.randrange(1, g.cols - 1)',
+        '            y = rng.randint(int(g.rows * 0.3), int(g.rows * 0.7))',
+        '            g.ore(x, y, rng.choice(("#101010", "#C9A27E", "#3FD9D0", "#E0C040")))',
+        '        lava_x = rng.randint(2, max(3, g.cols - 9))',
+        '        for x in range(lava_x, min(g.cols, lava_x + rng.randint(4, 7))):',
+        '            floor[x] = floor[x] + 1',
+        '            g.block(x, floor[x], _c("#FF7A1A"), 1, 1, 18)',
+        '        g.glow(lava_x + 3, floor[min(len(floor) - 1, lava_x + 3)], cell * 8, _c("#FF8A2A"), 120)',
+        '        for _ in range(3):',
+        '            x = rng.randrange(2, g.cols - 2)',
+        '            y = floor[x] - 2',
+        '            g.glow(x + 0.5, y + 0.5, cell * 9, _c("#FFB347"), 110)',
+        '            g.block(x, y, _c("#FFD27A"))',
+        '            g.block(x, y + 1, _c("#7A4A1E"))',
+        '    elif kind == "nether":',
+        '        g.sky("#2A0A0D", "#7A2118")',
+        '        for x in range(g.cols):',
+        '            for y in range(g.rows):',
+        '                if rng.random() < 0.08:',
+        '                    g.block(x, y, _c("#3D1010"))',
+        '        ceiling = g.heights(0.16, 2.2, 5)',
+        '        for x, h in enumerate(ceiling):',
+        '            for y in range(0, h):',
+        '                g.block(x, y, _c("#6B2323"), 1, 1, 12)',
+        '            if rng.random() < 0.3:',
+        '                for i in range(rng.randint(1, 4)):',
+        '                    g.block(x, h + i, _c("#7C2B2B"), 1, 1, 10)',
+        '        for _ in range(max(2, g.cols // 10)):',
+        '            x = rng.randrange(1, g.cols - 2)',
+        '            y = ceiling[x] + rng.randint(1, 3)',
+        '            g.glow(x + 1, y + 1, cell * 7, _c("#FFC857"), 120)',
+        '            for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1), (1, 2)):',
+        '                g.block(x + dx, y + dy, _c("#F2B64A"), 1, 1, 18)',
+        '        lava_top = int(g.rows * 0.8)',
+        '        for y in range(lava_top, g.rows):',
+        '            g.block(0, y, _c("#FF6A13"), g.cols, 1)',
+        '        for x in range(g.cols):',
+        '            if rng.random() < 0.35:',
+        '                g.block(x, lava_top, _c("#FFB13B"))',
+        '            if rng.random() < 0.2:',
+        '                g.block(x, lava_top + 1, _c("#E0480C"))',
+        '        g.glow(g.cols * 0.5, lava_top, g.rect.width() * 0.5, _c("#FF7A1A"), 120)',
+        '        floor = g.heights(0.74, 2.0, 6)',
+        '        for x, h in enumerate(floor):',
+        '            top = min(h, lava_top - 1)',
+        '            if rng.random() < 0.55 or x % 11 < 6:',
+        '                for y in range(top, lava_top):',
+        '                    g.block(x, y, _c("#7B2D2D"), 1, 1, 14)',
+        '    elif kind == "snow":',
+        '        g.sky("#25416E", "#B7D2EA", 0.85)',
+        '        g.sun(g.cols * rng.uniform(0.15, 0.4), g.rows * 0.1, 3, "#F2F6FF", "#C9D9FF")',
+        '        g.clouds(3, 0.1, "#DCE7F5", 150)',
+        '        far = g.heights(0.6, 3.0, 9)',
+        '        for x, h in enumerate(far):',
+        '            for y in range(h, g.rows):',
+        '                g.block(x, y, _c("#8FA7C2"), 1, 1, 8)',
+        '        near = g.heights(0.74, 1.6, 7)',
+        '        _terrain(g, near, "#F4F8FB", "#E4ECF3", "#8A8F96", ("#101010", "#C9A27E", "#3FD9D0"))',
+        '        for _ in range(max(3, g.cols // 9)):',
+        '            x = rng.randrange(2, g.cols - 2)',
+        '            g.spruce(x, near[x], rng.randint(3, 5))',
+        '        for _ in range(int(g.cols * g.rows * 0.01)):',
+        '            g.block(rng.randrange(g.cols), rng.randrange(int(g.rows * 0.8)), _c("#FFFFFF"))',
+        '    elif kind == "sea":',
+        '        g.sky("#4FA8E8", "#CDEBFF", 0.6)',
+        '        g.sun(g.cols * rng.uniform(0.6, 0.85), g.rows * 0.1, 4, "#FFF6B8", "#FFE08A")',
+        '        g.clouds(4, 0.1)',
+        '        horizon = int(g.rows * 0.5)',
+        '        for y in range(horizon, g.rows):',
+        '            t = (y - horizon) / max(1, g.rows - horizon)',
+        '            base = _lerp(_c("#2F8FD6"), _c("#0F3F7A"), t)',
+        '            for x in range(g.cols):',
+        '                g.block(x, y, base, 1, 1, 8)',
+        '        for x in range(g.cols):',
+        '            if rng.random() < 0.4:',
+        '                g.block(x, horizon + rng.randint(0, 2), _c("#9BD3F7"))',
+        '        isle = g.cols * rng.uniform(0.2, 0.7)',
+        '        width = rng.randint(8, 12)',
+        '        for x in range(int(isle), int(isle) + width):',
+        '            edge = min(x - int(isle), int(isle) + width - x - 1)',
+        '            for y in range(horizon - min(3, edge + 1), horizon + 2):',
+        '                g.block(x, y, _c("#EAD79A") if y >= horizon - 1 else _c("#5FA84B"), 1, 1, 10)',
+        '        tx = int(isle) + width // 2',
+        '        for i in range(5):',
+        '            g.block(tx, horizon - 3 - i, _c("#8A5B34"), 1, 1, 6)',
+        '        for dx in (-2, -1, 0, 1, 2):',
+        '            g.block(tx + dx, horizon - 8, _c("#3F9B3A"), 1, 1, 14)',
+        '        g.block(tx - 1, horizon - 9, _c("#3F9B3A"))',
+        '        g.block(tx + 1, horizon - 9, _c("#3F9B3A"))',
+        '        g.block(tx - 3, horizon - 7, _c("#3F9B3A"))',
+        '        g.block(tx + 3, horizon - 7, _c("#3F9B3A"))',
+        '    else:',
+        '        g.sky("#6DB6F5", "#CBE9FF", 0.75)',
+        '        g.sun(g.cols * rng.uniform(0.62, 0.85), g.rows * 0.1, 4, "#FFF2A8", "#FFE27A")',
+        '        g.clouds(4, 0.1)',
+        '        far = g.heights(0.58, 2.6, 9)',
+        '        for x, h in enumerate(far):',
+        '            for y in range(h, g.rows):',
+        '                g.block(x, y, _c("#4E8F58"), 1, 1, 8)',
+        '        near = g.heights(0.72, 1.6, 7)',
+        '        _terrain(g, near, "#5FAE4A", "#8A5B34", "#7A7A7A", ("#101010", "#C9A27E", "#3FD9D0", "#E0C040"))',
+        '        spots = sorted(rng.sample(range(2, max(4, g.cols - 2)), min(max(2, g.cols // 9), max(1, g.cols - 4))))',
+        '        for x in spots:',
+        '            g.tree(x, near[x], rng.randint(3, 5), "#6B4A2B", "#3F8F34")',
+        '        for _ in range(max(2, g.cols // 6)):',
+        '            x = rng.randrange(g.cols)',
+        '            g.block(x, near[x] - 1, _c(rng.choice(("#E8D44D", "#D84A4A", "#5FAE4A"))))',
+        '    painter.restore()',
+    ])),
+    'spark_launcher.ui.widgets': (False, "\n".join([
+        'import hashlib',
+        'from pathlib import Path',
+        'from typing import Callable, Optional',
+        '',
+        'from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal',
+        'from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPixmap, QRadialGradient',
+        'from PySide6.QtWidgets import (QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QPushButton, QSizePolicy,',
+        '                               QVBoxLayout, QWidget)',
+        '',
+        'from spark_launcher.core import net, paths',
+        'from spark_launcher.core.i18n import tr',
+        'from spark_launcher.ui import scene, theme, voxel, workers',
+        '',
+        '',
+        'def seed_colors(text: str):',
+        '    digest = hashlib.sha256(text.encode("utf-8")).digest()',
+        '    hue1 = digest[0] / 256 * 360',
+        '    hue2 = (hue1 + 40 + digest[1] / 255 * 60) % 360',
+        '    first = QColor.fromHsl(int(hue1), 190, 105)',
+        '    second = QColor.fromHsl(int(hue2), 200, 72)',
+        '    return first, second',
+        '',
+        '',
+        'def button(text: str, variant: str = "", parent: Optional[QWidget] = None) -> QPushButton:',
+        '    widget = QPushButton(tr(text), parent)',
+        '    if variant:',
+        '        widget.setProperty("variant", variant)',
+        '    widget.setCursor(Qt.PointingHandCursor)',
+        '    return widget',
+        '',
+        '',
+        'def label(text: str, role: str = "", parent: Optional[QWidget] = None, wrap: bool = False) -> QLabel:',
+        '    widget = QLabel(tr(text), parent)',
+        '    if role:',
+        '        widget.setObjectName(role)',
+        '    widget.setWordWrap(wrap)',
+        '    return widget',
+        '',
+        '',
+        'def repolish(widget: QWidget) -> None:',
+        '    widget.style().unpolish(widget)',
+        '    widget.style().polish(widget)',
+        '    widget.update()',
+        '',
+        '',
+        'def shadow(widget: QWidget, blur: int = 40, alpha: int = 120) -> None:',
+        '    effect = QGraphicsDropShadowEffect(widget)',
+        '    effect.setBlurRadius(blur)',
+        '    effect.setOffset(0, 10)',
+        '    effect.setColor(QColor(0, 0, 0, alpha))',
+        '    widget.setGraphicsEffect(effect)',
+        '',
+        '',
+        'def human_count(value: int) -> str:',
+        '    for limit, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):',
+        '        if value >= limit:',
+        '            return f"{value / limit:.1f}".rstrip("0").rstrip(".") + suffix',
+        '    return str(value)',
+        '',
+        '',
+        'def human_time(seconds: int) -> str:',
+        '    if seconds < 60:',
+        '        return "not played yet" if seconds == 0 else f"{seconds}s"',
+        '    minutes = seconds // 60',
+        '    if minutes < 60:',
+        '        return f"{minutes} min"',
+        '    return f"{minutes // 60} h {minutes % 60} min"',
+        '',
+        '',
+        'class Art(QWidget):',
+        '    flat = False',
+        '    KINDS = ("forest", "desert", "cave", "nether", "snow", "sea")',
+        '    kind = ""',
+        '',
+        '    def __init__(self, seed: str, glyph: str = "", radius: int = 14, parent: Optional[QWidget] = None):',
+        '        super().__init__(parent)',
+        '        self.seed = seed',
+        '        self.glyph = glyph or (seed[:1].upper() if seed else "S")',
+        '        self.radius = radius',
+        '        self.setAttribute(Qt.WA_TransparentForMouseEvents)',
+        '',
+        '    def set_seed(self, seed: str, glyph: str = "", kind: str = "") -> None:',
+        '        self.seed = seed',
+        '        self.kind = kind',
+        '        self.glyph = glyph or (seed[:1].upper() if seed else "S")',
+        '        self.update()',
+        '',
+        '    def paintEvent(self, event) -> None:',
+        '        painter = QPainter(self)',
+        '        painter.setRenderHint(QPainter.Antialiasing)',
+        '        rect = QRectF(self.rect())',
+        '        path = QPainterPath()',
+        '        path.addRoundedRect(rect, self.radius, self.radius)',
+        '        painter.setClipPath(path)',
+        '        digest = hashlib.sha256(self.seed.encode("utf-8")).digest()',
+        '        if Art.flat:',
+        '            first, second = seed_colors(self.seed)',
+        '            gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())',
+        '            gradient.setColorAt(0.0, first)',
+        '            gradient.setColorAt(1.0, second)',
+        '            painter.fillRect(rect, gradient)',
+        '            self._glyph(painter, rect)',
+        '            return',
+        '        kind = self.kind or self.KINDS[digest[2] % len(self.KINDS)]',
+        '        shift = digest[0] / 256 * 360',
+        '        pixmap = scene.render(kind, rect.width(), rect.height(), self.seed, theme.ACCENT, theme.BG, 0.0 if kind in voxel.KINDS else shift)',
+        '        painter.drawPixmap(self.rect(), pixmap)',
+        '        shade = QLinearGradient(rect.topLeft(), rect.bottomLeft())',
+        '        shade.setColorAt(0.0, QColor(0, 0, 0, 0))',
+        '        shade.setColorAt(1.0, QColor(0, 0, 0, 110))',
+        '        painter.fillRect(rect, shade)',
+        '        self._glyph(painter, rect)',
+        '',
+        '    def _glyph(self, painter: QPainter, rect: QRectF) -> None:',
+        '        font = QFont()',
+        '        font.setPixelSize(int(min(rect.width(), rect.height()) * 0.42))',
+        '        font.setBold(True)',
+        '        painter.setFont(font)',
+        '        painter.setPen(QColor(255, 255, 255, 80))',
+        '        painter.drawText(rect, Qt.AlignCenter, self.glyph)',
+        '',
+        '',
+        'class RemoteIcon(QLabel):',
+        '    def __init__(self, size: int = 56, parent: Optional[QWidget] = None):',
+        '        super().__init__(parent)',
+        '        self._size = size',
+        '        self.setFixedSize(size, size)',
+        '        self.setStyleSheet(f"background: {theme.SURFACE_3}; border-radius: 12px;")',
+        '        self.setAlignment(Qt.AlignCenter)',
+        '',
+        '    def load(self, url: str) -> None:',
+        '        if not url:',
+        '            return',
+        '        name = hashlib.sha1(url.encode("utf-8")).hexdigest() + ".img"',
+        '        path = paths.cache_dir() / name',
+        '        if path.exists():',
+        '            self._show(path)',
+        '            return',
+        '',
+        '        def fetch() -> Path:',
+        '            net.download(url, path)',
+        '            return path',
+        '',
+        '        workers.run(fetch, on_result=self._show, on_error=lambda exc: None)',
+        '',
+        '    def _show(self, path) -> None:',
+        '        pixmap = QPixmap(str(path))',
+        '        if pixmap.isNull():',
+        '            return',
+        '        scaled = pixmap.scaled(self._size, self._size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)',
+        '        target = QPixmap(self._size, self._size)',
+        '        target.fill(Qt.transparent)',
+        '        painter = QPainter(target)',
+        '        painter.setRenderHint(QPainter.Antialiasing)',
+        '        clip = QPainterPath()',
+        '        clip.addRoundedRect(QRectF(0, 0, self._size, self._size), 12, 12)',
+        '        painter.setClipPath(clip)',
+        '        painter.drawPixmap((self._size - scaled.width()) // 2, (self._size - scaled.height()) // 2, scaled)',
+        '        painter.end()',
+        '        self.setPixmap(target)',
+        '',
+        '',
+        'class Segmented(QWidget):',
+        '    changed = Signal(str)',
+        '',
+        '    def __init__(self, options, parent: Optional[QWidget] = None):',
+        '        super().__init__(parent)',
+        '        layout = QHBoxLayout(self)',
+        '        layout.setContentsMargins(0, 0, 0, 0)',
+        '        layout.setSpacing(6)',
+        '        self._buttons = {}',
+        '        self.value = options[0][0]',
+        '        for key, text in options:',
+        '            btn = QPushButton(tr(text))',
+        '            btn.setProperty("seg", True)',
+        '            btn.setCursor(Qt.PointingHandCursor)',
+        '            btn.clicked.connect(self._make_handler(key))',
+        '            layout.addWidget(btn)',
+        '            self._buttons[key] = btn',
+        '        layout.addStretch(1)',
+        '        self._apply()',
+        '',
+        '    def _make_handler(self, key: str) -> Callable:',
+        '        def handler() -> None:',
+        '            self.set_value(key)',
+        '',
+        '        return handler',
+        '',
+        '    def set_value(self, key: str) -> None:',
+        '        if key == self.value:',
+        '            return',
+        '        self.value = key',
+        '        self._apply()',
+        '        self.changed.emit(key)',
+        '',
+        '    def _apply(self) -> None:',
+        '        for key, btn in self._buttons.items():',
+        '            btn.setProperty("active", key == self.value)',
+        '            repolish(btn)',
+        '',
+        '',
+        'class ClickableFrame(QFrame):',
+        '    clicked = Signal()',
+        '',
+        '    def mousePressEvent(self, event) -> None:',
+        '        if event.button() == Qt.LeftButton:',
+        '            self.clicked.emit()',
+        '        super().mousePressEvent(event)',
+        '',
+        '',
+        'class Toast(QLabel):',
+        '    COLORS = {"info": theme.SURFACE_3, "ok": "#12382b", "error": "#3a1a20"}',
+        '    BORDERS = {"info": theme.BORDER, "ok": "#1f6b50", "error": "#7a2a35"}',
+        '',
+        '    def __init__(self, parent: QWidget):',
+        '        super().__init__(parent)',
+        '        self.setWordWrap(True)',
+        '        self.hide()',
+        '        self._timer = QTimer(self)',
+        '        self._timer.setSingleShot(True)',
+        '        self._timer.timeout.connect(self.hide)',
+        '',
+        '    def show_message(self, text: str, kind: str = "info") -> None:',
+        '        self.setStyleSheet(',
+        '            f"background: {self.COLORS.get(kind, theme.SURFACE_3)}; border: 1px solid {self.BORDERS.get(kind, theme.BORDER)};"',
+        '            f"border-radius: 12px; padding: 12px 16px; color: {theme.TEXT}; font-weight: 600;"',
+        '        )',
+        '        self.setText(tr(text))',
+        '        self.setFixedWidth(min(420, max(240, self.parentWidget().width() // 3)))',
+        '        self.adjustSize()',
+        '        self.reposition()',
+        '        self.show()',
+        '        self.raise_()',
+        '        self._timer.start(4500 if kind == "error" else 3000)',
+        '',
+        '    def reposition(self) -> None:',
+        '        parent = self.parentWidget()',
+        '        self.move(parent.width() - self.width() - 24, parent.height() - self.height() - 64)',
+        '',
+        '',
+        'class Avatar(QLabel):',
+        '    def __init__(self, size: int = 28, parent: Optional[QWidget] = None):',
+        '        super().__init__(parent)',
+        '        self._size = size',
+        '        self.setFixedSize(size, size)',
+        '        self.setAlignment(Qt.AlignCenter)',
+        '        self._letter("?")',
+        '',
+        '    def _letter(self, text: str) -> None:',
+        '        self.setPixmap(QPixmap())',
+        '        self.setText(text)',
+        '        self.setStyleSheet(f"background: {theme.ACCENT}; border-radius: {self._size // 2}px; font-weight: 800; color: {theme.accent_text()};")',
+        '',
+        '    def set_account(self, account) -> None:',
+        '        self._letter(account.name[:1].upper() if account else "+")',
+        '        if account is None or account.kind != "microsoft":',
+        '            return',
+        '        from spark_launcher.core import skins',
+        '',
+        '        workers.run(skins.fetch, account.id, on_result=self._skin)',
+        '',
+        '    def _skin(self, path) -> None:',
+        '        if not path:',
+        '            return',
+        '        from PySide6.QtGui import QImage',
+        '',
+        '        image = QImage(str(path))',
+        '        if image.isNull() or image.width() < 32:',
+        '            return',
+        '        head = image.copy(8, 8, 8, 8)',
+        '        if image.height() >= 16 and image.width() >= 48:',
+        '            overlay = image.copy(40, 8, 8, 8)',
+        '            painter = QPainter(head)',
+        '            painter.drawImage(0, 0, overlay)',
+        '            painter.end()',
+        '        pixmap = QPixmap.fromImage(head).scaled(self._size, self._size, Qt.IgnoreAspectRatio, Qt.FastTransformation)',
+        '        self.setText("")',
+        '        self.setStyleSheet("background: transparent; border-radius: 6px;")',
+        '        self.setPixmap(pixmap)',
+    ])),
+    'spark_launcher.ui.window': (False, "\n".join([
+        'from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt',
+        'from PySide6.QtGui import QColor, QKeySequence, QShortcut, QLinearGradient, QPainter, QPixmap',
+        'from PySide6.QtWidgets import (QFrame, QGraphicsOpacityEffect, QHBoxLayout, QMainWindow, QMenu, QProgressBar, QPushButton, QStackedWidget,',
+        '                               QVBoxLayout, QWidget)',
+        '',
+        'from spark_launcher import APP_NAME, __version__',
+        'from spark_launcher.core.i18n import tr',
+        'from spark_launcher.ui import icons, scene, theme, translate, voxel',
+        'from spark_launcher.ui.console import ConsoleWindow',
+        'from spark_launcher.ui.context import Context',
+        'from spark_launcher.ui.pages.accounts import AccountsPage',
+        'from spark_launcher.ui.pages.discover import DiscoverPage',
+        'from spark_launcher.ui.pages.home import HomePage',
+        'from spark_launcher.ui.pages.library import LibraryPage',
+        'from spark_launcher.ui.pages.servers import ServersPage',
+        'from spark_launcher.ui.pages.settings import SettingsPage',
+        'from spark_launcher.ui.widgets import Avatar, Toast, label, repolish',
+        '',
+        '',
+        'class Logo(QWidget):',
+        '    def __init__(self):',
+        '        super().__init__()',
+        '        self.setFixedSize(34, 34)',
+        '',
+        '    def paintEvent(self, event) -> None:',
+        '        painter = QPainter(self)',
+        '        painter.setRenderHint(QPainter.Antialiasing)',
+        '        gradient = QLinearGradient(0, 0, 34, 34)',
+        '        gradient.setColorAt(0, QColor(theme.ACCENT))',
+        '        gradient.setColorAt(1, QColor(theme.ACCENT_2))',
+        '        painter.setBrush(gradient)',
+        '        painter.setPen(Qt.NoPen)',
+        '        painter.drawRoundedRect(0, 0, 34, 34, 10, 10)',
+        '        painter.setPen(QColor(theme.accent_text()))',
+        '        font = painter.font()',
+        '        font.setPixelSize(19)',
+        '        font.setBold(True)',
+        '        painter.setFont(font)',
+        '        painter.drawText(self.rect(), Qt.AlignCenter, "S")',
+        '',
+        '',
+        'class Backdrop(QWidget):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.strength = 1.0',
+        '        self._custom = None',
+        '        self._custom_path = ""',
+        '',
+        '    def custom_pixmap(self, path: str):',
+        '        if path != self._custom_path:',
+        '            self._custom_path = path',
+        '            pixmap = QPixmap(path)',
+        '            self._custom = None if pixmap.isNull() else pixmap',
+        '        return self._custom',
+        '',
+        '    def paintEvent(self, event) -> None:',
+        '        painter = QPainter(self)',
+        '        painter.fillRect(self.rect(), QColor(theme.BG))',
+        '        s = self.ctx.settings',
+        '        height = int(self.height() * 0.95)',
+        '        pixmap = None',
+        '        if s.scene == "custom" and s.custom_background:',
+        '            source = self.custom_pixmap(s.custom_background)',
+        '            if source is not None:',
+        '                pixmap = source.scaled(self.width(), height, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)',
+        '        elif s.scene in scene.SCENES:',
+        '            pixmap = scene.render(s.scene, self.width(), height, "backdrop", theme.ACCENT, theme.BG)',
+        '        if pixmap is None:',
+        '            return',
+        '        painter.setOpacity(self.strength)',
+        '        painter.drawPixmap(0, 0, pixmap)',
+        '        painter.setOpacity(1.0)',
+        '        if s.scene in voxel.KINDS:',
+        '            painter.fillRect(self.rect(), QColor(6, 8, 14, 125))',
+        '        fade = QLinearGradient(0, 0, 0, height)',
+        '        clear = QColor(theme.BG)',
+        '        clear.setAlpha(0)',
+        '        soft = QColor(theme.BG)',
+        '        soft.setAlpha(70)',
+        '        fade.setColorAt(0.0, clear)',
+        '        fade.setColorAt(0.5, soft)',
+        '        fade.setColorAt(1.0, QColor(theme.BG))',
+        '        painter.fillRect(0, 0, self.width(), height, fade)',
+        '        if self.strength < 1.0:',
+        '            veil = QColor(theme.BG)',
+        '            veil.setAlpha(int(255 * (1 - self.strength) * 0.9))',
+        '            painter.fillRect(self.rect(), veil)',
+        '',
+        '',
+        'class AccountChip(QFrame):',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.setObjectName("chip")',
+        '        self.setCursor(Qt.PointingHandCursor)',
+        '        self.setFixedHeight(40)',
+        '        layout = QHBoxLayout(self)',
+        '        layout.setContentsMargins(6, 0, 16, 0)',
+        '        layout.setSpacing(10)',
+        '        self.avatar = Avatar(28)',
+        '        self.name = label("Sign in", "h3")',
+        '        layout.addWidget(self.avatar)',
+        '        layout.addWidget(self.name)',
+        '        ctx.accounts_changed.connect(self.refresh)',
+        '        self.refresh()',
+        '',
+        '    def refresh(self) -> None:',
+        '        account = self.ctx.active_account()',
+        '        self.avatar.set_account(account)',
+        '        self.name.setText(account.name if account else "Add account")',
+        '',
+        '    def mousePressEvent(self, event) -> None:',
+        '        accounts = self.ctx.all_accounts()',
+        '        if not accounts:',
+        '            self.ctx.navigate.emit("accounts")',
+        '            return',
+        '        active = self.ctx.active_account()',
+        '        menu = QMenu(self)',
+        '        for account in accounts:',
+        '            action = menu.addAction(("●  " if active and account.id == active.id else "      ") + account.name)',
+        '            action.triggered.connect(self.make_switch(account.id))',
+        '        menu.addSeparator()',
+        '        menu.addAction("Manage accounts").triggered.connect(self.open_accounts)',
+        '        menu.exec(self.mapToGlobal(self.rect().bottomLeft()))',
+        '',
+        '    def make_switch(self, account_id: str):',
+        '        def handler() -> None:',
+        '            self.ctx.select_account(account_id)',
+        '',
+        '        return handler',
+        '',
+        '    def open_accounts(self) -> None:',
+        '        self.ctx.navigate.emit("accounts")',
+        '',
+        '',
+        'class MainWindow(QMainWindow):',
+        '    NAV = (("home", "Home"), ("library", "Library"), ("discover", "Discover"), ("servers", "Servers"), ("settings", "Settings"))',
+        '',
+        '    def __init__(self, ctx: Context):',
+        '        super().__init__()',
+        '        self.ctx = ctx',
+        '        self.setWindowTitle(APP_NAME)',
+        '        self.resize(ctx.app.window_width, ctx.app.window_height)',
+        '        QShortcut(QKeySequence(Qt.Key_F11), self, self.toggle_fullscreen)',
+        '        QShortcut(QKeySequence(Qt.Key_Escape), self, self.leave_fullscreen)',
+        '        self.setMinimumSize(1020, 660)',
+        '        for number, key in enumerate(("home", "library", "discover", "servers", "settings"), 1):',
+        '            QShortcut(QKeySequence(f"Ctrl+{number}"), self, lambda key=key: self.go(key))',
+        '        QShortcut(QKeySequence("Ctrl+N"), self, lambda: self.go("library:new"))',
+        '        self.current = "home"',
+        '        self.build()',
+        '        ctx.navigate.connect(self.go)',
+        '        ctx.status.connect(self.on_status)',
+        '        ctx.toast.connect(self.on_toast)',
+        '        ctx.game_stopped.connect(self.on_game_stopped)',
+        '        ctx.game_started.connect(self.on_game_started)',
+        '        self.console = ConsoleWindow(ctx)',
+        '        ctx.console_begin.connect(self.on_console_begin)',
+        '        ctx.console_fail.connect(self.on_console_fail)',
+        '        ctx.theme_changed.connect(self.rebuild)',
+        '        ctx.profile_changed.connect(self.rebuild)',
+        '',
+        '    def build(self) -> None:',
+        '        root = Backdrop(self.ctx)',
+        '        self.backdrop = root',
+        '        outer = QVBoxLayout(root)',
+        '        outer.setContentsMargins(0, 0, 0, 0)',
+        '        outer.setSpacing(0)',
+        '        bar = QFrame()',
+        '        bar.setObjectName("topbar")',
+        '        bar.setFixedHeight(66)',
+        '        row = QHBoxLayout(bar)',
+        '        row.setContentsMargins(24, 0, 24, 0)',
+        '        row.setSpacing(6)',
+        '        row.addWidget(Logo())',
+        '        row.addWidget(label(APP_NAME, "h2"))',
+        '        row.addSpacing(28)',
+        '        self.nav_buttons = {}',
+        '        for key, text in self.NAV:',
+        '            btn = QPushButton(tr(text))',
+        '            btn.setIcon(icons.icon(icons.NAV_ICONS[key], 20))',
+        '            btn.setIconSize(QSize(20, 20))',
+        '            btn.setProperty("nav", True)',
+        '            btn.setCursor(Qt.PointingHandCursor)',
+        '            btn.clicked.connect(self.make_nav(key))',
+        '            row.addWidget(btn)',
+        '            self.nav_buttons[key] = btn',
+        '        row.addStretch(1)',
+        '        row.addWidget(AccountChip(self.ctx), 0, Qt.AlignVCenter)',
+        '        outer.addWidget(bar)',
+        '        self.stack = QStackedWidget()',
+        '        self.pages = {',
+        '            "home": HomePage(self.ctx),',
+        '            "library": LibraryPage(self.ctx),',
+        '            "discover": DiscoverPage(self.ctx),',
+        '            "servers": ServersPage(self.ctx),',
+        '            "settings": SettingsPage(self.ctx),',
+        '            "accounts": AccountsPage(self.ctx),',
+        '        }',
+        '        for page in self.pages.values():',
+        '            self.stack.addWidget(page)',
+        '        outer.addWidget(self.stack, 1)',
+        '        status = QFrame()',
+        '        status.setObjectName("statusbar")',
+        '        status.setFixedHeight(36)',
+        '        srow = QHBoxLayout(status)',
+        '        srow.setContentsMargins(24, 0, 24, 0)',
+        '        self.status_text = label("Ready", "muted")',
+        '        self.progress = QProgressBar()',
+        '        self.progress.setFixedWidth(260)',
+        '        self.progress.setFixedHeight(8)',
+        '        self.progress.setTextVisible(False)',
+        '        self.progress.hide()',
+        '        srow.addWidget(self.status_text, 1)',
+        '        srow.addWidget(self.progress)',
+        '        srow.addSpacing(16)',
+        '        srow.addWidget(label(f"v{__version__}", "muted"))',
+        '        outer.addWidget(status)',
+        '        old = self.centralWidget()',
+        '        self.setCentralWidget(root)',
+        '        if old is not None:',
+        '            old.deleteLater()',
+        '        self.toast = Toast(root)',
+        '        self.go(self.current)',
+        '',
+        '    def rebuild(self) -> None:',
+        '        self.build()',
+        '        translate.apply(self)',
+        '',
+        '    def on_toast(self, text: str, kind: str) -> None:',
+        '        self.toast.show_message(text, kind)',
+        '',
+        '    def make_nav(self, key: str):',
+        '        def handler() -> None:',
+        '            self.go(key)',
+        '',
+        '        return handler',
+        '',
+        '    def go(self, target: str) -> None:',
+        '        key, _, arg = target.partition(":")',
+        '        if key not in self.pages:',
+        '            return',
+        '        self.current = key',
+        '        page = self.pages[key]',
+        '        if self.stack.currentWidget() is not page:',
+        '            self.stack.setCurrentWidget(page)',
+        '            self.fade_in(page)',
+        '        self.backdrop.strength = 1.0 if key == "home" else 0.42',
+        '        self.backdrop.update()',
+        '        for name, btn in self.nav_buttons.items():',
+        '            btn.setProperty("active", name == key)',
+        '            repolish(btn)',
+        '        opener = getattr(page, "open_with", None)',
+        '        if opener is not None and arg:',
+        '            opener(arg)',
+        '',
+        '    def fade_in(self, page: QWidget) -> None:',
+        '        effect = QGraphicsOpacityEffect(page)',
+        '        page.setGraphicsEffect(effect)',
+        '        animation = QPropertyAnimation(effect, b"opacity", page)',
+        '        animation.setDuration(220)',
+        '        animation.setStartValue(0.0)',
+        '        animation.setEndValue(1.0)',
+        '        animation.setEasingCurve(QEasingCurve.OutCubic)',
+        '        animation.finished.connect(lambda: page.setGraphicsEffect(None))',
+        '        self._fade = animation',
+        '        animation.start()',
+        '',
+        '    def on_status(self, text: str, done: int, total: int) -> None:',
+        '        if not text and not total:',
+        '            self.status_text.setText("Ready")',
+        '            self.progress.hide()',
+        '            return',
+        '        self.status_text.setText(text or "Working")',
+        '        if total > 0:',
+        '            self.progress.setRange(0, total)',
+        '            self.progress.setValue(min(done, total))',
+        '        else:',
+        '            self.progress.setRange(0, 0)',
+        '        self.progress.show()',
+        '',
+        '    def on_console_begin(self, instance_id: str, name: str) -> None:',
+        '        self.hide()',
+        '',
+        '    def on_console_fail(self, text: str) -> None:',
+        '        self.show()',
+        '        self.console.raise_()',
+        '',
+        '    def on_game_started(self, instance_id: str) -> None:',
+        '        pass',
+        '',
+        '    def on_game_stopped(self, instance_id: str, code: int) -> None:',
+        '        if not self.isVisible():',
+        '            self.show()',
+        '        if code != 0:',
+        '            self.toast.show_message("The game closed unexpectedly. Open the instance and view the log.", "error")',
+        '        self.ctx.instances_changed.emit()',
+        '',
+        '    def showEvent(self, event) -> None:',
+        '        super().showEvent(event)',
+        '        translate.apply(self)',
+        '',
+        '    def toggle_fullscreen(self) -> None:',
+        '        if self.isFullScreen():',
+        '            self.showNormal()',
+        '        else:',
+        '            self.showFullScreen()',
+        '',
+        '    def leave_fullscreen(self) -> None:',
+        '        if self.isFullScreen():',
+        '            self.showNormal()',
+        '',
+        '    def resizeEvent(self, event) -> None:',
+        '        super().resizeEvent(event)',
+        '        self.toast.reposition()',
+        '',
+        '    def closeEvent(self, event) -> None:',
+        '        if not self.isFullScreen() and not self.isMaximized():',
+        '            self.ctx.app.window_width = self.width()',
+        '            self.ctx.app.window_height = self.height()',
+        '        self.ctx.save_app()',
+        '        super().closeEvent(event)',
+    ])),
+    'spark_launcher.ui.workers': (False, "\n".join([
+        'from typing import Any, Callable, Optional, Set',
+        '',
+        'from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot',
+        '',
+        'from spark_launcher.core.logs import get',
+        '',
+        'log = get("workers")',
+        '',
+        '',
+        'class Dispatcher(QObject):',
+        '    call = Signal(object, object)',
+        '',
+        '    def __init__(self) -> None:',
+        '        super().__init__()',
+        '        self.call.connect(self._run)',
+        '',
+        '    @Slot(object, object)',
+        '    def _run(self, fn: Callable, payload: Any) -> None:',
+        '        try:',
+        '            fn(payload)',
+        '        except Exception:',
+        '            log.exception("ui callback failed")',
+        '',
+        '',
+        '_dispatcher: Optional[Dispatcher] = None',
+        '_active: Set["_Job"] = set()',
+        '',
+        '',
+        'def dispatcher() -> Dispatcher:',
+        '    global _dispatcher',
+        '    if _dispatcher is None:',
+        '        _dispatcher = Dispatcher()',
+        '    return _dispatcher',
+        '',
+        '',
+        'def _emit(callback, payload) -> None:',
+        '    try:',
+        '        dispatcher().call.emit(callback, payload)',
+        '    except RuntimeError:',
+        '        pass',
+        '',
+        '',
+        'class _Job(QRunnable):',
+        '    def __init__(self, fn, args, kwargs, on_result, on_error, on_progress):',
+        '        super().__init__()',
+        '        self.fn, self.args, self.kwargs = fn, args, kwargs',
+        '        self.on_result, self.on_error, self.on_progress = on_result, on_error, on_progress',
+        '',
+        '    def run(self) -> None:',
+        '        try:',
+        '            kwargs = dict(self.kwargs)',
+        '            if self.on_progress is not None:',
+        '                kwargs["progress"] = lambda status, done, total: _emit(self.on_progress, (status, done, total))',
+        '            value = self.fn(*self.args, **kwargs)',
+        '        except Exception as exc:',
+        '            log.exception("background task failed")',
+        '            if self.on_error is not None:',
+        '                _emit(self.on_error, exc)',
+        '        else:',
+        '            if self.on_result is not None:',
+        '                _emit(self.on_result, value)',
+        '        finally:',
+        '            _active.discard(self)',
+        '',
+        '',
+        'def run(fn: Callable, *args, on_result: Optional[Callable] = None, on_error: Optional[Callable] = None,',
+        '        on_progress: Optional[Callable] = None, **kwargs) -> None:',
+        '    dispatcher()',
+        '    job = _Job(fn, args, kwargs, on_result, on_error, on_progress)',
+        '    _active.add(job)',
+        '    QThreadPool.globalInstance().start(job)',
+    ])),
 }
 
-if not os.path.exists("settings.json"):
-    with open("settings.json", "w") as f:
-        json.dump(default_settings, f, indent=4)
 
-def load_settings():
-    with open("settings.json", "r") as f:
-        s = f.read().replace("\t", "").replace("\n", "").replace(",}", "}").replace(",]", "]")
-        return json.loads(s)
+class BundleLoader(importlib.abc.Loader):
+    def __init__(self, source):
+        self.source = source
 
-def save_settings(data):
-    with open("settings.json", "w") as f:
-        json.dump(data, f, indent=4)
-
-def format_size(num_bytes):
-    if num_bytes is None or num_bytes < 0:
-        return "Unknown"
-    num_bytes = float(num_bytes)
-    if num_bytes >= 1024 ** 3:
-        return f"{num_bytes / (1024 ** 3):.2f} GB"
-    if num_bytes >= 1024 ** 2:
-        return f"{num_bytes / (1024 ** 2):.2f} MB"
-    if num_bytes >= 1024:
-        return f"{num_bytes / 1024:.2f} KB"
-    return f"{int(num_bytes)} B"
-
-def get_vanilla_download_size(version_id):
-    try:
-        manifest = SESSION.get(
-            "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json",
-            timeout=15
-        ).json()
-        url = None
-        for v in manifest.get("versions", []):
-            if v.get("id") == version_id:
-                url = v.get("url")
-                break
-        if not url:
-            return None
-        info = SESSION.get(url, timeout=15).json()
-        total = 0
-        client = info.get("downloads", {}).get("client", {})
-        total += client.get("size") or 0
-        for lib in info.get("libraries", []):
-            downloads = lib.get("downloads", {})
-            if "artifact" in downloads:
-                total += downloads["artifact"].get("size") or 0
-            for classifier in downloads.get("classifiers", {}).values():
-                total += classifier.get("size") or 0
-        asset_index = info.get("assetIndex", {})
-        total += asset_index.get("totalSize") or 0
-        return total
-    except Exception:
+    def create_module(self, spec):
         return None
 
-data = load_settings()
-_user_info = data.get("User-info") or [{}]
-if not isinstance(_user_info[0], dict):
-    _user_info = [{}]
-username = _user_info[0].get("username") or ""
-uid = _user_info[0].get("UUID")
-mc_dir = data.get("Minecraft-home") or mc_dir
-
-if not os.path.exists(mc_dir):
-    try:
-        os.makedirs(os.path.join(mc_dir, "versions"), exist_ok=True)
-    except Exception:
-        pass
-
-class _Design:
-    BG = "#0a0a0a"
-    BG_SECONDARY = "#111111"
-    BG_TERTIARY = "#181818"
-    BG_HOVER = "#1e1e1e"
-    BG_ACTIVE = "#252525"
-
-    FG = "#ffffff"
-    FG_SECONDARY = "#a0a0a0"
-    FG_MUTED = "#6a6a6a"
-    FG_DISABLED = "#404040"
-
-    ACCENT = "#f5c842"
-    ACCENT_HOVER = "#ffe066"
-    ACCENT_SOFT = "#3d3618"
-    ACCENT_GLOW = "#f5c842"
-
-    SUCCESS = "#22c55e"
-    SUCCESS_HOVER = "#4ade80"
-    SUCCESS_SOFT = "#143d1e"
-
-    ERROR = "#ef4444"
-    ERROR_HOVER = "#f87171"
-    ERROR_SOFT = "#3d1414"
-
-    WARNING = "#fbbf24"
-    WARNING_HOVER = "#fcd34d"
-    WARNING_SOFT = "#3d3010"
-
-    BORDER = "#2a2a2a"
-    BORDER_LIGHT = "#333333"
-    BORDER_FOCUS = "#f5c842"
-
-    SHADOW_1 = "#000000"
-    SHADOW_2 = "#000000"
-    SHADOW_3 = "#000000"
-
-    RADIUS_SM = 8
-    RADIUS_MD = 12
-    RADIUS_LG = 16
-    RADIUS_XL = 24
-
-    SPACING_XS = 4
-    SPACING_SM = 8
-    SPACING_MD = 16
-    SPACING_LG = 24
-    SPACING_XL = 32
-
-    SIDEBAR_WIDTH = 72
-    SIDEBAR_WIDTH_EXPANDED = 220
-    HEADER_HEIGHT = 48
-
-    @staticmethod
-    def scale(v, sf):
-        return max(1, int(v * sf))
-
-    @staticmethod
-    def brighten(c, f=1.15):
-        c = c.lstrip("#")
-        try:
-            r, g, b = (int(c[i:i+2], 16) for i in (0,2,4))
-            return f"#{min(255,int(r*f)):02x}{min(255,int(g*f)):02x}{min(255,int(b*f)):02x}"
-        except: return c
-
-    @staticmethod
-    def darken(c, f=0.7):
-        c = c.lstrip("#")
-        try:
-            r, g, b = (int(c[i:i+2], 16) for i in (0,2,4))
-            return f"#{int(r*f):02x}{int(g*f):02x}{int(b*f):02x}"
-        except: return c
-
-    @staticmethod
-    def blend(c1, c2, t):
-        c1, c2 = c1.lstrip("#"), c2.lstrip("#")
-        try:
-            a = [int(c1[i:i+2], 16) for i in (0,2,4)]
-            b = [int(c2[i:i+2], 16) for i in (0,2,4)]
-            return f"#{int(a[0]+(b[0]-a[0])*t):02x}{int(a[1]+(b[1]-a[1])*t):02x}{int(a[2]+(b[2]-a[2])*t):02x}"
-        except: return c2
-
-
-class ModernCard(tk.Frame):
-    def __init__(self, parent, elevated=False, radius=None, **kw):
-        bg = kw.pop("bg", _Design.BG_SECONDARY)
-        super().__init__(parent, bg=bg, **kw)
-        self.elevated = elevated
-        self.radius = radius or _Design.RADIUS_MD
-        self._hover = False
-        self._cv = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
-        self._cv.place(x=0, y=0, relwidth=1, relheight=1)
-        self._cv.bind("<Configure>", lambda e: self._paint())
-        self.bind("<Enter>", lambda e: self._set_hover(True))
-        self.bind("<Leave>", lambda e: self._set_hover(False))
-        self._paint()
-
-    def _set_hover(self, v):
-        self._hover = v
-        self._paint()
-
-    def _rr(self, x1, y1, x2, y2, r, fill="", outline=""):
-        r = max(2, min(r, (x2-x1)//2, (y2-y1)//2))
-        pts = [x1+r, y1, x2-r, y1, x2, y1, x2, y1+r, x2, y2-r, x2, y2,
-               x2-r, y2, x1+r, y2, x1, y2, x1, y2-r, x1, y1+r, x1, y1]
-        return self._cv.create_polygon(pts, smooth=True, fill=fill, outline=outline)
-
-    def _paint(self):
-        c = self._cv
-        c.delete("all")
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 10 or h < 10:
-            return
-
-        bg = self.cget("bg")
-        border = _Design.BORDER_LIGHT if (self._hover or self.elevated) else _Design.BORDER
-
-        if self.elevated:
-            for i in range(3, 0, -1):
-                self._rr(i, i+1, w-i, h-i, max(2, self.radius-i), fill=_Design.SHADOW_2, outline="")
-        self._rr(1, 1, w-2, h-2, self.radius, fill=bg, outline=border)
-
-        if self._hover:
-            self._rr(2, 2, w-3, h-3, max(2, self.radius-1), fill="", outline=_Design.ACCENT_SOFT)
-
-
-class ModernButton(tk.Canvas):
-    def __init__(self, parent, text, command, variant="primary", icon="", 
-                 w=None, h=None, radius=None, font_size=11, weight="bold", **kw):
-        variants = {
-            "primary":    (_Design.ACCENT, _Design.ACCENT_HOVER, _Design.BG, "#000000"),
-            "secondary":  (_Design.BG_TERTIARY, _Design.BG_HOVER, _Design.FG, _Design.BORDER),
-            "success":    (_Design.SUCCESS, _Design.SUCCESS_HOVER, _Design.BG, _Design.SUCCESS_SOFT),
-            "danger":     (_Design.ERROR, _Design.ERROR_HOVER, _Design.BG, _Design.ERROR_SOFT),
-            "ghost":      (_Design.BG_SECONDARY, _Design.BG_HOVER, _Design.FG, _Design.BORDER),
-        }
-        bg, hover, fg, border = variants.get(variant, variants["primary"])
-        self.variant = variant
-        self.bg, self.hover_bg, self.fg, self.border_color = bg, hover, fg, border
-        self.command = command
-        self.icon = icon
-        self.text = text
-        self.radius = radius or _Design.RADIUS_MD
-        self._cur_bg = bg
-        self._anim_job = None
-        self.font_spec = ("Segoe UI", font_size, weight)
-        super().__init__(parent, bg=parent.cget("bg"), highlightthickness=0, bd=0, cursor="hand2")
-        if w and h: self.configure(width=w, height=h)
-        else:
-            _txt = (icon + "  " + text).strip() if icon else text
-            try:
-                _fm = tk.font.Font(family="Segoe UI", size=font_size, weight=weight)
-                tw = _fm.measure(_txt)
-            except Exception:
-                tw = len(_txt) * max(7, font_size) * 0.62
-            self.configure(width=int(tw) + 34, height=38)
-        self.bind("<Configure>", lambda e: self._paint(self._cur_bg))
-        self.bind("<Enter>", lambda e: self._animate(hover))
-        self.bind("<Leave>", lambda e: self._animate(bg))
-        self.bind("<ButtonPress-1>", lambda e: self._paint(_Design.darken(self._cur_bg, 0.85)))
-        self.bind("<ButtonRelease-1>", self._release)
-        self._paint(bg)
-
-    def _animate(self, target):
-        self._anim_target = target
-        if self._anim_job:
-            try: self.after_cancel(self._anim_job)
-            except: pass
-        self._anim_step()
-
-    def _anim_step(self):
-        if self._cur_bg == self._anim_target:
-            self._anim_job = None
-            return
-        self._paint(_Design.blend(self._cur_bg, self._anim_target, 0.3))
-        self._anim_job = self.after(16, self._anim_step)
-
-    def _release(self, e):
-        self._animate(self.hover_bg)
-        if self.command:
-            try: self.command()
-            except: pass
-
-    def _rr(self, x1, y1, x2, y2, r, fill="", outline=""):
-        r = max(2, min(r, (x2-x1)//2, (y2-y1)//2))
-        pts = [x1+r, y1, x2-r, y1, x2, y1, x2, y1+r, x2, y2-r, x2, y2,
-               x2-r, y2, x1+r, y2, x1, y2, x1, y2-r, x1, y1+r, x1, y1]
-        return self.create_polygon(pts, smooth=True, fill=fill, outline=outline)
-
-    def _paint(self, color):
-        self._cur_bg = color
-        self.delete("all")
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 10 or h < 10: return
-        self.configure(bg=self.master.cget("bg"))
-
-        if self.variant != "ghost":
-            for i in range(2, 0, -1):
-                self._rr(i, i+1, w-i, h-i, max(2, self.radius-i), fill=_Design.SHADOW_1, outline="")
-
-        self._rr(1, 1, w-2, h-2, self.radius, fill=color, outline=self.border_color if self.variant=="secondary" else "")
-
-        if self.variant == "primary" and h > 14:
-            self._rr(3, 2, w-3, int(h*0.4), max(2, self.radius-1), fill="", outline=_Design.brighten(color, 1.1))
-
-        txt = (self.icon + "  " + self.text).strip() if self.icon else self.text
-        self.create_text(w//2, h//2+1, text=txt, fill=self.fg, font=self.font_spec)
-
-
-class ModernInput(tk.Entry):
-    def __init__(self, parent, placeholder="", show=None, **kw):
-        super().__init__(parent, bg=_Design.BG_TERTIARY, fg=_Design.FG,
-                         insertbackground=_Design.ACCENT, relief="flat", bd=0,
-                         highlightthickness=1, highlightbackground=_Design.BORDER,
-                         highlightcolor=_Design.BORDER_FOCUS, font=("Segoe UI", 11), **kw)
-        self.placeholder = placeholder
-        self.show_char = show
-        self._has_placeholder = False
-        if placeholder and not self.get():
-            self._show_placeholder()
-        self.bind("<FocusIn>", self._on_focus_in)
-        self.bind("<FocusOut>", self._on_focus_out)
-
-    def _show_placeholder(self):
-        self.config(show="", fg=_Design.FG_MUTED)
-        self.delete(0, tk.END)
-        self.insert(0, self.placeholder)
-        self._has_placeholder = True
-
-    def _clear_placeholder(self):
-        if self._has_placeholder:
-            self.config(show=self.show_char or "", fg=_Design.FG)
-            self.delete(0, tk.END)
-            self._has_placeholder = False
-
-    def _on_focus_in(self, e): self._clear_placeholder()
-    def _on_focus_out(self, e):
-        if not self.get(): self._show_placeholder()
-
-    def get_value(self):
-        return "" if self._has_placeholder else self.get()
-
-
-class ModernSlider(tk.Canvas):
-    def __init__(self, parent, from_, to, variable, command=None, height=8,
-                 bg=_Design.BG_SECONDARY, **kw):
-        super().__init__(parent, height=height + 20, bg=bg, highlightthickness=0, bd=0, **kw)
-        self.from_ = float(from_)
-        self.to = float(to)
-        self.var = variable
-        self.command = command
-        self.track_h = height
-        self.handle_r = max(8, height + 2)
-        self.bind("<Configure>", lambda e: self._draw())
-        self.bind("<Button-1>", self._on_press)
-        self.bind("<B1-Motion>", self._on_press)
-        self._draw()
-
-    def _val(self):
-        try:
-            return float(self.var.get())
-        except Exception:
-            return self.from_
-
-    def _x(self, v):
-        frac = (v - self.from_) / (self.to - self.from_) if self.to != self.from_ else 0.0
-        frac = max(0.0, min(1.0, frac))
-        w = self.winfo_width()
-        pad = self.handle_r + 3
-        return pad + frac * (w - 2 * pad)
-
-    def _val_from_x(self, x):
-        w = self.winfo_width()
-        pad = self.handle_r + 3
-        frac = (x - pad) / (w - 2 * pad) if (w - 2 * pad) > 0 else 0.0
-        frac = max(0.0, min(1.0, frac))
-        return self.from_ + frac * (self.to - self.from_)
-
-    def _draw(self):
-        self.delete("all")
-        w = self.winfo_width()
-        h = self.winfo_height()
-        if w < 6:
-            return
-        y = h // 2
-        pad = self.handle_r + 3
-        self.create_line(pad, y, w - pad, y, width=self.track_h,
-                         fill=_Design.BG_TERTIARY, capstyle="round")
-        cx = self._x(self._val())
-        self.create_line(pad, y, cx, y, width=self.track_h,
-                         fill=_Design.ACCENT, capstyle="round")
-        self.create_oval(cx - self.handle_r, y - self.handle_r,
-                         cx + self.handle_r, y + self.handle_r,
-                         fill=_Design.ACCENT, outline=_Design.BG, width=2)
-
-    def _on_press(self, e):
-        v = self._val_from_x(e.x)
-        try:
-            self.var.set(round(v))
-        except Exception:
-            self.var.set(v)
-        if self.command:
-            try:
-                self.command(self.var.get())
-            except Exception:
-                self.command(str(self.var.get()))
-        self._draw()
-
-
-class SidebarItem(tk.Frame):
-    def __init__(self, parent, launcher, icon, label, view_name, **kw):
-        bg = kw.pop("bg", _Design.BG)
-        super().__init__(parent, bg=bg, **kw)
-        self.launcher = launcher
-        self.view_name = view_name
-        self._active = False
-        self._hover = False
-
-        self.canvas = tk.Canvas(self, width=44, height=44, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
-        self.canvas.pack(pady=6)
-        self.canvas.bind("<Button-1>", self._on_click)
-        self.canvas.bind("<Enter>", lambda e: self._set_hover(True))
-        self.canvas.bind("<Leave>", lambda e: self._set_hover(False))
-
-        self.lbl = tk.Label(self, text=label, bg=bg, fg=_Design.FG_MUTED, font=("Segoe UI", 9))
-        self.lbl.pack()
-
-        self.icon = icon
-        self._paint()
-
-    def _set_hover(self, v):
-        self._hover = v
-        self._paint()
-
-    def set_active(self, v):
-        self._active = v
-        self._paint()
-
-    def _paint(self):
-        c = self.canvas
-        c.delete("all")
-        w, h = 44, 44
-        r = 12
-        bg = _Design.BG_HOVER if (self._hover or self._active) else _Design.BG
-        c.configure(bg=bg)
-        c.create_oval(4, 4, w-4, h-4, fill=bg, outline=_Design.ACCENT if self._active else _Design.BORDER)
-        icon = (self.icon or "").replace("\ufe0f", "")
-        c.create_text(w//2, h//2, text=icon, fill=_Design.ACCENT if self._active else (_Design.FG_SECONDARY if not self._hover else _Design.FG), font=("Segoe UI Emoji", 17), anchor="center")
-        self.lbl.config(fg=_Design.ACCENT if self._active else (_Design.FG if self._hover else _Design.FG_MUTED))
-
-    def _on_click(self, e):
-        self.launcher._switch_view(self.view_name)
-
-
-class Sidebar(tk.Frame):
-    def __init__(self, parent, launcher, **kw):
-        super().__init__(parent, bg=_Design.BG, width=_Design.SIDEBAR_WIDTH, **kw)
-        self.launcher = launcher
-        self.pack_propagate(False)
-        self.items = {}
-
-        logo = tk.Label(self, text="⚡", bg=_Design.BG, fg=_Design.ACCENT, font=("Segoe UI", 24), cursor="hand2")
-        logo.pack(pady=(_Design.SPACING_LG, 0))
-        logo.bind("<Button-1>", lambda e: self.launcher._open_launch())
-        logo.bind("<Enter>", lambda e: logo.config(fg=_Design.ACCENT_HOVER))
-        logo.bind("<Leave>", lambda e: logo.config(fg=_Design.ACCENT))
-        tk.Label(self, text="Play", bg=_Design.BG, fg=_Design.FG_SECONDARY, font=("Segoe UI", 8, "bold"), cursor="hand2").pack(pady=(0, _Design.SPACING_MD))
-        self.logo = logo
-
-        for icon, label, view in [
-            ("🏠", "Home", "dashboard"),
-            ("👤", "Accounts", "accounts"),
-            ("🎮", "Game", "game"),
-            ("📦", "Mods", "mods"),
-            ("🖥", "Server", "server"),
-            ("⚙", "Settings", "settings"),
-        ]:
-            item = SidebarItem(self, launcher, icon, label, view)
-            item.pack(fill="x", padx=12, pady=2)
-            self.items[view] = item
-
-        tk.Frame(self, bg=_Design.BORDER, height=1).pack(fill="x", padx=12, pady=_Design.SPACING_MD)
-
-        version_lbl = tk.Label(self, text="v1.0.0", bg=_Design.BG, fg=_Design.FG_DISABLED, font=("Segoe UI", 8))
-        version_lbl.pack(side="bottom", pady=_Design.SPACING_SM)
-
-    def set_active(self, view):
-        for v, item in self.items.items():
-            item.set_active(v == view)
-
-class Pycraft:
-    def __init__(self):
-        self.data = load_settings()
-        _accs = [a for a in (self.data.get("User-info") or []) if isinstance(a, dict) and a.get("username")]
-        self.username = (_accs[0].get("username") if _accs else "") or ""
-        self.uid = _accs[0].get("UUID") if _accs else None
-        self.mc_dir = self.data.get("Minecraft-home") or mc_dir
-        self.light = bool(self.data.get("Light-Mode", LOW_END))
-        self.versions_map = {}
-
-        if HAS_BOOTSTRAP and style is not None:
-            self.window = style.master
-        else:
-            self.window = tk.Tk()
-
-        self.window.title("Spark-Launcher")
-        try:
-            self.window.iconbitmap("icon.ico")
-        except Exception:
-            pass
-
-        self.window.update_idletasks()
-        sw = self.window.winfo_screenwidth()
-        sh = self.window.winfo_screenheight()
-
-        self.W = min(1200, max(900, sw - 80))
-        self.H = min(750, max(600, sh - 100))
-        if sw <= 1280:
-            self.W = min(self.W, sw - 20)
-            self.H = min(self.H, sh - 40)
-
-        self.sx = self.W / 1200.0
-        self.sy = self.H / 750.0
-        self.sf = min(self.sx, self.sy)
-
-        x = max(0, (sw - self.W) // 2)
-        y = max(0, (sh - self.H) // 2)
-        self.window.geometry(f"{self.W}x{self.H}+{x}+{y}")
-        self.window.configure(bg=_Design.BG)
-        self.window.minsize(900, 600)
-        self.window.resizable(True, True)
-
-        self.console_visible = False
-        self.console_width = 380
-        self.console_queue = queue.Queue()
-        self.console_lines = []
-        self._dl_active = False
-        self._dl_value = 0
-        self._dl_max = 0
-        self._mc_proc = None
-        self._launch_time = 0.0
-        self._last_dl_pct = -1
-        self.current_view = "dashboard"
-        self._keep_hidden = set()
-        self._srv_proc = None
-        self._srv_players = set()
-        self._srv_q = queue.Queue()
-        self._srv_selected = None
-        self._srv_status = "offline"
-        self._fm_path = None
-
-        self.green = _Design.SUCCESS
-        self.green_hover = _Design.SUCCESS_HOVER
-        self.red = _Design.ERROR
-        self.red_hover = _Design.ERROR_HOVER
-        self.accent = _Design.ACCENT
-        self.accent_hover = _Design.ACCENT_HOVER
-        self.muted = _Design.FG_MUTED
-        self.fg = _Design.FG
-        self.bg = _Design.BG
-        self.card = _Design.BG_SECONDARY
-        self.border = _Design.BORDER
-        self.input_bg = _Design.BG_TERTIARY
-        self.gray_btn = _Design.BG_TERTIARY
-        self.gray_hover = _Design.BG_HOVER
-        self.f_title = ("Segoe UI", 16, "bold")
-        self.f_large = ("Segoe UI", 13, "bold")
-        self.f_medium = ("Segoe UI", 12)
-        self.f_small = ("Segoe UI", 11)
-        self.f_entry = ("Segoe UI", 11)
-        self.f_tiny = ("Segoe UI", 9)
-
-        self.window.overrideredirect(True)
-        self._rz_handles = []
-        self.window.after(60, self._post_win_setup)
-
-        self._setup_styles()
-        self._build_ui()
-        self.window.after(150, self._console_pump)
-        self.window.after(300, self._srv_pump)
-        self.window.after(12000, self._slideshow_tick)
-        self.window.mainloop()
-
-    def _setup_styles(self):
-        st = ttk.Style()
-        if HAS_BOOTSTRAP:
-            try:
-                st.configure("Spark.Horizontal.TProgressbar", background=_Design.ACCENT,
-                             troughcolor=_Design.BG_TERTIARY, bordercolor=_Design.BG_SECONDARY,
-                             lightcolor=_Design.ACCENT, darkcolor=_Design.ACCENT, thickness=12)
-                st.configure("Spark.Horizontal.TScale", troughcolor=_Design.BG_TERTIARY,
-                             background=_Design.BG_SECONDARY, lightcolor=_Design.ACCENT,
-                             darkcolor=_Design.ACCENT)
-            except Exception:
-                pass
-            return
-        st = ttk.Style()
-        try:
-            st.theme_use("clam")
-        except Exception:
-            return
-        st.configure("TCombobox", fieldbackground=_Design.BG_TERTIARY, background=_Design.BG_SECONDARY,
-                     foreground=_Design.FG, arrowcolor=_Design.ACCENT, bordercolor=_Design.BORDER,
-                     lightcolor=_Design.BG_SECONDARY, darkcolor=_Design.BG_SECONDARY, insertcolor=_Design.ACCENT,
-                     padding=8)
-        st.map("TCombobox",
-               fieldbackground=[("readonly", _Design.BG_TERTIARY)],
-               foreground=[("readonly", _Design.FG)],
-               selectbackground=[("readonly", _Design.ACCENT)],
-               selectforeground=[("readonly", _Design.BG)])
-        st.configure("TCheckbutton", background=_Design.BG_SECONDARY, foreground=_Design.FG,
-                     focuscolor=_Design.BG_SECONDARY, bordercolor=_Design.BG_SECONDARY,
-                     lightcolor=_Design.BG_SECONDARY, darkcolor=_Design.BG_SECONDARY, arrowcolor=_Design.ACCENT)
-        st.map("TCheckbutton",
-               background=[("active", _Design.BG_SECONDARY)],
-               foreground=[("active", _Design.ACCENT)])
-        st.configure("Horizontal.TScale", background=_Design.BG_SECONDARY, troughcolor=_Design.BG_TERTIARY,
-                     bordercolor=_Design.BG_SECONDARY, lightcolor=_Design.ACCENT, darkcolor=_Design.ACCENT)
-        st.configure("Horizontal.TProgressbar", background=_Design.ACCENT, troughcolor=_Design.BG_TERTIARY,
-                      bordercolor=_Design.BG_SECONDARY, lightcolor=_Design.ACCENT, darkcolor=_Design.ACCENT,
-                      thickness=10)
-        st.configure("Spark.Horizontal.TProgressbar", background=_Design.ACCENT, troughcolor=_Design.BG_TERTIARY,
-                      bordercolor=_Design.BG_SECONDARY, lightcolor=_Design.ACCENT, darkcolor=_Design.ACCENT,
-                      thickness=12)
-        for sb in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
-            st.configure(sb, background=_Design.BG_SECONDARY, troughcolor=_Design.BG,
-                         bordercolor=_Design.BG, arrowcolor=_Design.ACCENT, relief="flat")
-            st.map(sb, background=[("active", _Design.BG_HOVER)])
-        st.configure("Treeview", background=_Design.BG_SECONDARY, foreground=_Design.FG,
-                     fieldbackground=_Design.BG_SECONDARY, bordercolor=_Design.BORDER, rowheight=28)
-        st.map("Treeview", background=[("selected", _Design.ACCENT)], foreground=[("selected", _Design.BG)])
-        st.configure("Treeview.Heading", background=_Design.BG_TERTIARY, foreground=_Design.FG, relief="flat")
-        self.window.option_add("*TCombobox*Listbox.background", _Design.BG_TERTIARY)
-        self.window.option_add("*TCombobox*Listbox.foreground", _Design.FG)
-        self.window.option_add("*TCombobox*Listbox.selectBackground", _Design.ACCENT)
-        self.window.option_add("*TCombobox*Listbox.selectForeground", _Design.BG)
-        self.window.option_add("*TCombobox*Listbox.font", ("Segoe UI", 10))
-
-    @staticmethod
-    def _add_hover(btn, hover_color):
-        normal = btn.cget("bg")
-        btn.bind("<Enter>", lambda e: btn.config(bg=hover_color))
-        btn.bind("<Leave>", lambda e: btn.config(bg=normal))
-
-                                         
-    def _post_win_setup(self):
-        if os.name != "nt":
-            return
-        try:
-            import ctypes
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(self.window.winfo_id()) or self.window.winfo_id()
-            self._hwnd = hwnd
-                                            
-            try:
-                pref = ctypes.c_int(2)                
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
-                dark = ctypes.c_int(1)
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)
-            except Exception:
-                pass
-                                                            
-            try:
-                GWL_EXSTYLE = -20
-                style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-                style = (style | 0x40000) & ~0x80                                
-                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-                self.window.withdraw()
-                self.window.after(30, self.window.deiconify)
-            except Exception:
-                pass
-        except Exception:
-            pass
-        self._build_resize_handles()
-
-    def _build_resize_handles(self):
-        self._rz_dir = None
-        specs = [
-            ("n", dict(x=0, y=0, relwidth=1, height=5), "sb_v_double_arrow"),
-            ("s", dict(x=0, rely=1.0, y=-5, relwidth=1, height=5), "sb_v_double_arrow"),
-            ("w", dict(x=0, y=0, width=5, relheight=1), "sb_h_double_arrow"),
-            ("e", dict(relx=1.0, x=-5, y=0, width=5, relheight=1), "sb_h_double_arrow"),
-            ("nw", dict(x=0, y=0, width=12, height=12), "size_nw_se"),
-            ("ne", dict(relx=1.0, x=-12, y=0, width=12, height=12), "size_ne_sw"),
-            ("sw", dict(x=0, rely=1.0, y=-12, width=12, height=12), "size_ne_sw"),
-            ("se", dict(relx=1.0, rely=1.0, x=-12, y=-12, width=12, height=12), "size_nw_se"),
-        ]
-        for d, place_kw, cur in specs:
-            h = tk.Frame(self.window, bg=_Design.BG)
-            h.place(**place_kw)
-            h.configure(cursor=cur)
-            h.bind("<Button-1>", lambda e, dd=d: self._rz_start(e, dd))
-            h.bind("<B1-Motion>", self._rz_motion)
-            self._rz_handles.append(h)
-        for h in self._rz_handles:
-            h.lift()
-
-    def _rz_start(self, e, d):
-        self._rz_dir = d
-        self._rz_geo = (self.window.winfo_width(), self.window.winfo_height())
-        self._rz_ptr = (e.x_root, e.y_root)
-
-    def _rz_motion(self, e):
-        if not self._rz_dir:
-            return
-        try:
-            min_w, min_h = self.window.minsize()
-        except Exception:
-            min_w, min_h = 640, 420
-        w0, h0 = self._rz_geo
-        dx = e.x_root - self._rz_ptr[0]
-        dy = e.y_root - self._rz_ptr[1]
-        w, h = w0, h0
-        if "e" in self._rz_dir:
-            w = max(min_w, w0 + dx)
-        if "w" in self._rz_dir:
-            w = max(min_w, w0 - dx)
-        if "s" in self._rz_dir:
-            h = max(min_h, h0 + dy)
-        if "n" in self._rz_dir:
-            h = max(min_h, h0 - dy)
-        if w != self.window.winfo_width() or h != self.window.winfo_height():
-            self.window.geometry(f"{int(w)}x{int(h)}")
-
-    def _traffic_light(self, parent, x, color, hover, glyph, cmd):
-        c = tk.Canvas(parent, width=13, height=13, bg=self.bg, highlightthickness=0, cursor="hand2")
-        dot = c.create_oval(1, 1, 12, 12, fill=color, outline="")
-        g = c.create_text(6, 6, text=glyph, fill="#5a201e", font=("Segoe UI", max(6, self._fs(8)), "bold"), state="hidden")
-        c.bind("<Button-1>", lambda e: cmd())
-        c.bind("<Enter>", lambda e: c.itemconfig(g, state="normal"))
-        c.bind("<Leave>", lambda e: c.itemconfig(g, state="hidden"))
-        c.place(x=x, y=16)
-        return c
-
-    def _toggle_max(self):
-        try:
-            if self.window.state() == "zoomed":
-                self.window.state("normal")
-            else:
-                self.window.state("zoomed")
-        except Exception:
-            pass
-
-    def _drag_start(self, e):
-        if self.window.state() == "zoomed":
-            self._drag_off = None
-            return
-        self._drag_off = (e.x_root - self.window.winfo_x(), e.y_root - self.window.winfo_y())
-
-    def _drag_motion(self, e):
-        if not getattr(self, "_drag_off", None) or self.window.state() == "zoomed":
-            return
-        self.window.geometry(f"+{e.x_root - self._drag_off[0]}+{e.y_root - self._drag_off[1]}")
-
-    def _fs(self, base):
-        return max(8, int(base * self.sf))
-
-    def _x(self, v):
-        return int(v * self.sx)
-
-    def _y(self, v):
-        return int(v * self.sy)
-
-    def _resolve(self, c):
-        spec = {
-            "col1": 16, "col2": 346, "col3": 676, "col4": 906,
-            "w1": 314, "w2": 314, "w3": 210, "w4": 278,
-        }
-        return spec.get(c, 0)
-
-    def _button(self, parent, text, command, bg, hover, font, w=None, h=None, radius=12, **kw):
-        variant = "secondary"
-        if bg in (self.green, self.green_hover):
-            variant = "success"
-        elif bg in (self.red, self.red_hover):
-            variant = "danger"
-        elif bg in (self.gray_btn, self.gray_hover):
-            variant = "ghost"
-        elif bg in (self.accent, self.accent_hover):
-            variant = "primary"
-        b = ModernButton(parent, text, command, variant, "", w=w, h=h, radius=radius)
-        b.bg, b.hover_bg, b.fg, b.border_color = bg, hover, _Design.FG, _Design.BORDER
-        b.font_spec = font if isinstance(font, tuple) else ("Segoe UI", 11)
-        b._cur_bg = bg
-        b._paint(bg)
-        return b
-
-    def _entry(self, parent, textvariable=None, font=None, placeholder="", show=None, **kw):
-        e = ModernInput(parent, placeholder=placeholder, show=show, **kw)
-        if textvariable is not None:
-            e.config(textvariable=textvariable)
-        if font is not None:
-            e.config(font=font)
-        return e
-
-    def _build_ui(self):
-        self.window.configure(bg=_Design.BG)
-
-        self.main_container = tk.Frame(self.window, bg=_Design.BG)
-        self.main_container.place(x=0, y=0, relwidth=1, relheight=1)
-
-        self.sidebar = Sidebar(self.main_container, self)
-        self.sidebar.place(x=0, y=0, width=_Design.SIDEBAR_WIDTH, relheight=1)
-
-        self.content_area = tk.Frame(self.main_container, bg=_Design.BG)
-        self.content_area.place(x=_Design.SIDEBAR_WIDTH, y=0, relwidth=1, relheight=1, width=-_Design.SIDEBAR_WIDTH)
-
-        self.header = tk.Frame(self.content_area, bg=_Design.BG_SECONDARY, height=_Design.HEADER_HEIGHT)
-        self.header.pack(fill="x", side="top")
-        self.header.pack_propagate(False)
-
-        self._make_traffic_lights()
-
-        self.view_container = tk.Frame(self.content_area, bg=_Design.BG)
-        self.view_container.pack(fill="both", expand=True)
-
-        self.status_bar = tk.Frame(self.content_area, bg=_Design.BG_TERTIARY, height=40)
-        self.status_bar.pack(fill="x", side="bottom")
-        self.status_bar.pack_propagate(False)
-
-        self.status_dot = tk.Label(self.status_bar, text="●", bg=_Design.BG_TERTIARY, fg=_Design.SUCCESS, font=("Segoe UI", 10))
-        self.status_dot.pack(side="left", padx=(_Design.SPACING_MD, _Design.SPACING_SM))
-        self.status_lbl = tk.Label(self.status_bar, text="Ready", bg=_Design.BG_TERTIARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 10))
-        self.status_lbl.pack(side="left")
-        self.console_btn = tk.Label(self.status_bar, text="⌨ Console", bg=_Design.BG_TERTIARY, fg=_Design.FG_SECONDARY, cursor="hand2", font=("Segoe UI", 10))
-        self.console_btn.pack(side="right", padx=_Design.SPACING_MD)
-        self.console_btn.bind("<Button-1>", lambda e: self._toggle_console())
-        self.console_btn.bind("<Enter>", lambda e: self.console_btn.config(fg=_Design.ACCENT))
-        self.console_btn.bind("<Leave>", lambda e: self.console_btn.config(fg=_Design.FG_SECONDARY))
-        self.instance_chip = tk.Label(self.status_bar, text="◈  Default", bg=_Design.BG_TERTIARY, fg=_Design.FG_MUTED, font=("Segoe UI", 10))
-        self.instance_chip.pack(side="right", padx=_Design.SPACING_LG)
-
-        self.progress_bar = ttk.Progressbar(self.status_bar, mode="determinate", maximum=100,
-                                            style="Spark.Horizontal.TProgressbar")
-        self.progress_lbl = tk.Label(self.status_bar, text="", bg=_Design.BG_TERTIARY, fg=_Design.ACCENT, font=("Segoe UI", 9))
-        self.progress_bar.place_forget()
-        self.progress_lbl.place_forget()
-
-        self.views = {}
-        self._create_views()
-        self._switch_view("dashboard")
-
-        self._build_console()
-        self.window.after(150, self._console_pump)
-        self.window.after(300, self._srv_pump)
-        self.window.after(12000, self._slideshow_tick)
-
-    def _make_traffic_lights(self):
-        dots = [
-            ("–", _Design.ACCENT, _Design.ACCENT_HOVER, self.window.iconify),
-            ("⤢", _Design.SUCCESS, _Design.SUCCESS_HOVER, self._toggle_max),
-            ("✕", "#ff5f57", "#ff8a80", self.window.destroy),
-        ]
-        n = len(dots)
-        for i, (glyph, color, hover, cmd) in enumerate(dots):
-            c = tk.Canvas(self.header, width=16, height=16, bg=_Design.BG_SECONDARY, highlightthickness=0, cursor="hand2")
-            offset = 14 + (n - 1 - i) * 24
-            c.place(relx=1.0, x=-offset, y=16, anchor="ne")
-            dot = c.create_oval(2, 2, 14, 14, fill=color, outline="")
-            g = c.create_text(8, 8, text=glyph, fill="#1a1a1a", font=("Segoe UI", 9, "bold"), state="normal")
-            c.bind("<Button-1>", lambda e, cc=cmd: cc())
-            c.bind("<Enter>", lambda e, c=c, h=hover: c.itemconfig(dot, fill=h))
-            c.bind("<Leave>", lambda e, c=c, col=color: c.itemconfig(dot, fill=col))
-
-    def _create_views(self):
-        for name in ("dashboard", "accounts", "game", "mods", "server", "settings", "launch"):
-            frame = tk.Frame(self.view_container, bg=_Design.BG)
-            frame.place(x=0, y=0, relwidth=1, relheight=1)
-            frame.place_forget()
-            self.views[name] = frame
-
-        self._build_dashboard_view()
-        self._build_accounts_view()
-        self._build_game_view()
-        self._build_mods_view()
-        self._build_server_view()
-        self._build_settings_view()
-        self._build_launch_view()
-
-    def _switch_view(self, name):
-        if name == self.current_view:
-            return
-        if self.current_view in self.views:
-            self.views[self.current_view].place_forget()
-        self.current_view = name
-        self.views[name].place(x=0, y=0, relwidth=1, relheight=1)
-        self.sidebar.set_active(name)
-        if hasattr(self, f"_on_view_{name}"):
-            getattr(self, f"_on_view_{name}")()
-
-    def _open_launch(self):
-        self._switch_view("launch")
-
-    def _skins_dir(self):
-        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skins")
-        try:
-            os.makedirs(d, exist_ok=True)
-        except Exception:
-            pass
-        return d
-
-    def _list_skins(self):
-        d = self._skins_dir()
-        out = []
-        try:
-            for f in os.listdir(d):
-                if f.lower().endswith((".png", ".gif")):
-                    out.append(f)
-        except Exception:
-            pass
-        return sorted(out, key=str.lower)
-
-    def _build_launch_view(self):
-        v = self.views["launch"]
-        scroll = tk.Canvas(v, bg=_Design.BG, highlightthickness=0, bd=0)
-        scroll.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-        inner = tk.Frame(scroll, bg=_Design.BG)
-        scroll.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: scroll.configure(scrollregion=scroll.bbox("all")))
-        scroll.bind_all("<MouseWheel>", lambda e: scroll.yview_scroll(-1 * (e.delta // 120), "units"), add="+")
-
-        header = tk.Frame(inner, bg=_Design.BG)
-        header.pack(fill="x", pady=(0, _Design.SPACING_LG))
-        tk.Label(header, text="Play", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 24, "bold")).pack(anchor="w")
-        tk.Label(header, text="Pick your version, instance, account and skin — then play.", bg=_Design.BG, fg=_Design.FG_SECONDARY, font=("Segoe UI", 11)).pack(anchor="w", pady=(4, 0))
-
-        cols = tk.Frame(inner, bg=_Design.BG)
-        cols.pack(fill="both", expand=True)
-        cols.columnconfigure(0, weight=1)
-        cols.columnconfigure(1, weight=1)
-
-        left = ModernCard(cols, elevated=True)
-        left.grid(row=0, column=0, padx=(0, _Design.SPACING_SM), sticky="nsew", pady=_Design.SPACING_SM)
-        self._build_launch_preview(left)
-
-        right = tk.Frame(cols, bg=_Design.BG)
-        right.grid(row=0, column=1, padx=(_Design.SPACING_SM, 0), sticky="nsew", pady=_Design.SPACING_SM)
-        self._build_launch_selectors(right)
-
-        play_bar = tk.Frame(inner, bg=_Design.BG)
-        play_bar.pack(fill="x", pady=_Design.SPACING_LG)
-        ModernButton(play_bar, "Play", self._launch_play, "success", "▶", w=260, h=52, font_size=14).pack(side="right")
-        ModernButton(play_bar, "Game Setup", lambda: self._switch_view("game"), "ghost", "⚙", w=160, h=52).pack(side="right", padx=(0, _Design.SPACING_SM))
-
-        # hidden holders used by run_mc (kept in sync from the launch screen)
-        if not getattr(self, "acc_options", None):
-            self.acc_options = ttk.Combobox(self.window, values=("cracked login", "ely_by login"), state="readonly")
-        if not getattr(self, "entry0", None):
-            self.entry0 = ttk.Entry(self.window)
-        self.acc_options.set("cracked login")
-
-        # restore last selections
-        data = self.data or {}
-        saved = load_settings()
-        self.play_gtype.set(saved.get("last_game_type") or data.get("last_game_type") or "Vanilla")
-        self.play_instance.set(saved.get("selected-instance") or "Default")
-        self.play_skin.set(saved.get("selected_skin") or "Default")
-        self.play_skin_path = os.path.join(self._skins_dir(), self.play_skin.get()) if self.play_skin.get() not in ("", "Default") else None
-        sel_acc = saved.get("selected_account") or self.username
-        self.play_account.set(sel_acc or "")
-        accs = self._accounts()
-        if sel_acc:
-            a = next((x for x in accs if x.get("username") == sel_acc), None)
-            if a:
-                self.play_acc_type.set(a.get("AUTH_TYPE") or "cracked login")
-                self.play_username.set(a.get("username") or "")
-            else:
-                self.play_acc_type.set("cracked login")
-                self.play_username.set(sel_acc)
-        else:
-            self.play_acc_type.set("cracked login")
-            self.play_username.set("")
-        self._launch_refresh_preview()
-        self._launch_load_versions(self.play_gtype.get())
-        self._launch_fill_instances()
-        self._launch_fill_accounts()
-        self._launch_fill_skins()
-
-    def _build_launch_preview(self, card):
-        card.config(bg=_Design.BG_SECONDARY)
-        body = tk.Frame(card, bg=_Design.BG_SECONDARY)
-        body.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-        tk.Label(body, text="READY TO PLAY", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, _Design.SPACING_SM))
-        self.launch_avatar = tk.Canvas(body, width=150, height=150, bg=_Design.BG_SECONDARY, highlightthickness=0, bd=0)
-        self.launch_avatar.pack(pady=(_Design.SPACING_MD, _Design.SPACING_LG))
-        self.launch_prev_ver = tk.Label(body, text="—", bg=_Design.BG_SECONDARY, fg=_Design.FG, font=("Segoe UI", 13, "bold"))
-        self.launch_prev_ver.pack()
-        self.launch_prev_inst = tk.Label(body, text="Instance: —", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 10))
-        self.launch_prev_inst.pack(pady=(2, 0))
-        self.launch_prev_acc = tk.Label(body, text="Account: —", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 10))
-        self.launch_prev_acc.pack(pady=(2, 0))
-        self.launch_prev_skin = tk.Label(body, text="Skin: Default", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 10))
-        self.launch_prev_skin.pack(pady=(2, 0))
-
-    def _launch_draw_avatar(self):
-        cv = self.launch_avatar
-        cv.delete("all")
-        name = self.play_username.get().strip() or "?"
-        skin = self.play_skin_path
-        if skin and os.path.isfile(skin):
-            try:
-                if not hasattr(self, "_launch_skin_img") or self._launch_skin_img_name != skin:
-                    self._launch_skin_img = tk.PhotoImage(file=skin)
-                    self._launch_skin_img_name = skin
-                img = self._launch_skin_img
-                cv.create_image(75, 75, image=img)
-                return
-            except Exception:
-                pass
-        color = self._AVATAR_COLORS[sum(map(ord, name)) % len(self._AVATAR_COLORS)]
-        cv.create_oval(15, 15, 135, 135, fill=color, outline="")
-        cv.create_text(75, 75, text=name[:1].upper(), fill="white", font=("Segoe UI", 54, "bold"))
-
-    def _launch_refresh_preview(self):
-        try:
-            self.launch_prev_ver.config(text=f"{self.play_gtype.get()}  ·  {self.play_version.get() or '—'}")
-            self.launch_prev_inst.config(text=f"Instance: {self.play_instance.get() or 'Default'}")
-            self.launch_prev_acc.config(text=f"Account: {self.play_username.get().strip() or '—'}")
-            self.launch_prev_skin.config(text=f"Skin: {self.play_skin.get() or 'Default'}")
-            self._launch_draw_avatar()
-        except Exception:
-            pass
-
-    def _build_launch_selectors(self, parent):
-        # type + version
-        vt_card = ModernCard(parent, elevated=True)
-        vt_card.pack(fill="x", pady=_Design.SPACING_SM)
-        tk.Label(vt_card, text="Version", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        self.play_gtype = StringVar()
-        gtype = ttk.Combobox(vt_card, textvariable=self.play_gtype, values=("Vanilla", "Forge", "NeoForge", "Fabric", "Quilt"), state="readonly", font=("Segoe UI", 11))
-        gtype.pack(fill="x", padx=_Design.SPACING_MD, pady=(_Design.SPACING_SM, 0))
-        gtype.bind("<<ComboboxSelected>>", lambda e: (self._launch_load_versions(self.play_gtype.get()), self._launch_refresh_preview()))
-        self.play_version = ttk.Combobox(vt_card, state="readonly", font=("Segoe UI", 11))
-        self.play_version.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        self.play_version.bind("<<ComboboxSelected>>", lambda e: self._launch_refresh_preview())
-
-        # instance
-        inst_card = ModernCard(parent, elevated=True)
-        inst_card.pack(fill="x", pady=_Design.SPACING_SM)
-        tk.Label(inst_card, text="Instance", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        inst_row = tk.Frame(inst_card, bg=_Design.BG_SECONDARY)
-        inst_row.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        self.play_instance = StringVar()
-        self.play_instance_cb = ttk.Combobox(inst_row, textvariable=self.play_instance, state="readonly", font=("Segoe UI", 11))
-        self.play_instance_cb.pack(side="left", fill="x", expand=True, padx=(0, _Design.SPACING_SM))
-        self.play_instance_cb.bind("<<ComboboxSelected>>", lambda e: self._launch_refresh_preview())
-        ModernButton(inst_row, "New", self._new_instance, "secondary", "+", w=80).pack(side="left")
-
-        # account
-        acc_card = ModernCard(parent, elevated=True)
-        acc_card.pack(fill="x", pady=_Design.SPACING_SM)
-        tk.Label(acc_card, text="Account", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        self.play_account = StringVar()
-        acc_pick = ttk.Combobox(acc_card, textvariable=self.play_account, state="readonly", font=("Segoe UI", 11))
-        acc_pick.pack(fill="x", padx=_Design.SPACING_MD, pady=(_Design.SPACING_SM, 0))
-        acc_pick.bind("<<ComboboxSelected>>", self._launch_on_account_pick)
-        self._launch_account_combo = acc_pick
-        acc_row = tk.Frame(acc_card, bg=_Design.BG_SECONDARY)
-        acc_row.pack(fill="x", padx=_Design.SPACING_MD, pady=(_Design.SPACING_SM, 0))
-        self.play_acc_type = StringVar()
-        at = ttk.Combobox(acc_row, textvariable=self.play_acc_type, values=("cracked login", "ely_by login"), state="readonly", font=("Segoe UI", 10), width=14)
-        at.pack(side="left", fill="x", expand=True, padx=(0, _Design.SPACING_SM))
-        at.bind("<<ComboboxSelected>>", lambda e: self._launch_refresh_preview())
-        self.play_username = StringVar()
-        ModernInput(acc_row, textvariable=self.play_username, placeholder="Username").pack(side="left", fill="x", expand=True, padx=(0, _Design.SPACING_SM))
-        self.play_username.trace_add("write", lambda *a: self._launch_refresh_preview())
-        ModernButton(acc_card, "Add / Manage", lambda: self._switch_view("accounts"), "ghost", "👤", w=160).pack(anchor="e", padx=_Design.SPACING_MD, pady=(0, _Design.SPACING_MD))
-
-        # skin
-        skin_card = ModernCard(parent, elevated=True)
-        skin_card.pack(fill="x", pady=_Design.SPACING_SM)
-        tk.Label(skin_card, text="Skin", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        self.play_skin = StringVar()
-        self.launch_skin_row = tk.Frame(skin_card, bg=_Design.BG_SECONDARY)
-        self.launch_skin_row.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        ModernButton(skin_card, "Import Skin…", self._launch_import_skin, "secondary", "📁", w=160).pack(anchor="e", padx=_Design.SPACING_MD, pady=(0, _Design.SPACING_MD))
-
-    def _launch_on_account_pick(self, event=None):
-        uname = self.play_account.get()
-        if not uname:
-            return
-        a = next((x for x in self._accounts() if x.get("username") == uname), None)
-        if a:
-            self.play_acc_type.set(a.get("AUTH_TYPE") or "cracked login")
-            self.play_username.set(a.get("username") or "")
-        self._launch_refresh_preview()
-
-    def _launch_fill_instances(self):
-        vals = ["Default"] + self._list_instances()
-        self.play_instance_cb["values"] = vals
-        if self.play_instance.get() not in vals:
-            self.play_instance.set("Default")
-        try:
-            self.play_instance_cb.current(vals.index(self.play_instance.get()))
-        except Exception:
-            pass
-
-    def _launch_fill_accounts(self):
-        vals = [a.get("username") for a in self._accounts()]
-        self._launch_account_combo["values"] = vals
-
-    def _launch_fill_skins(self):
-        for w in self.launch_skin_row.winfo_children():
-            w.destroy()
-        skins = ["Default"] + self._list_skins()
-        self._launch_skin_imgs = []
-        for s in skins:
-            name = s
-            btn = ModernButton(self.launch_skin_row, name if s == "Default" else s, lambda sv=s: self._launch_select_skin(sv), "ghost", "", w=92, h=34, font_size=9)
-            btn.pack(side="left", padx=(0, _Design.SPACING_SM), pady=2)
-            if s == self.play_skin.get():
-                try:
-                    btn._set_hover(True)
-                except Exception:
-                    pass
-
-    def _launch_select_skin(self, name):
-        self.play_skin.set(name)
-        self.play_skin_path = os.path.join(self._skins_dir(), name) if name not in ("", "Default") else None
-        self._launch_refresh_preview()
-        self._launch_fill_skins()
-
-    def _launch_import_skin(self):
-        f = filedialog.askopenfilename(title="Select skin image", filetypes=[("Images", "*.png *.gif")])
-        if not f:
-            return
-        dest = os.path.join(self._skins_dir(), os.path.basename(f))
-        try:
-            shutil.copy(f, dest)
-        except Exception as e:
-            showerror("Error", str(e))
-            return
-        self.play_skin.set(os.path.basename(dest))
-        self.play_skin_path = dest
-        self._launch_fill_skins()
-        self._launch_refresh_preview()
-
-    def _launch_load_versions(self, gtype):
-        cb = self.play_version
-
-        def work():
-            target = self._target_dir()
-            versions, vmap = [], {}
-            try:
-                if gtype == "Vanilla":
-                    try:
-                        available = minecraft_launcher_lib.utils.get_available_versions(target)
-                    except Exception:
-                        available = [{"type": "release", "id": "1.20.1"}]
-                    installed_ids = set()
-                    try:
-                        vdir = os.path.join(target, "versions")
-                        installed_ids = {n for n in os.listdir(vdir) if os.path.isfile(os.path.join(vdir, n, n + ".json"))}
-                    except Exception:
-                        installed_ids = set()
-                    for i in available:
-                        label = f'{i["type"]} {i["id"]}'
-                        versions.append(label)
-                        vmap[label] = i["id"]
-                    for vid in sorted(installed_ids - set(vmap.values())):
-                        label = f"custom {vid}"
-                        versions.append(label)
-                        vmap[label] = vid
-                elif gtype == "Forge":
-                    try:
-                        versions = sorted(minecraft_launcher_lib.forge.list_forge_versions(), key=self._version_sort_key, reverse=True)
-                    except Exception:
-                        versions = []
-                elif gtype == "Fabric":
-                    try:
-                        versions = sorted(get_stable_minecraft_versions(), key=self._version_sort_key, reverse=True)
-                    except Exception:
-                        versions = []
-                elif gtype == "NeoForge":
-                    try:
-                        nf = mod_loader.Neoforge()
-                        versions = sorted(nf.get_minecraft_versions(True), key=self._version_sort_key, reverse=True)
-                    except Exception:
-                        versions = []
-                elif gtype == "Quilt":
-                    try:
-                        versions = sorted(quilt.get_stable_minecraft_versions(), key=self._version_sort_key, reverse=True)
-                    except Exception:
-                        versions = []
-            except Exception:
-                versions, vmap = [], {}
-            self.window.after(0, lambda: self._launch_apply_versions(versions, vmap))
-
-        Thread(target=work, daemon=True).start()
-
-    def _launch_apply_versions(self, versions, vmap):
-        self.play_versions_map = vmap
-        self.play_version["values"] = versions or ["No versions found"]
-        if versions:
-            last = (self.data or {}).get("last_version") or load_settings().get("last_version")
-            if last and last in list(versions):
-                try:
-                    self.play_version.current(list(versions).index(last))
-                    self._launch_refresh_preview()
-                    return
-                except Exception:
-                    pass
-            self.play_version.current(0)
-        else:
-            self.play_version.set("No versions found")
-        self._launch_refresh_preview()
-
-    def _launch_play(self):
-        gtype = self.play_gtype.get()
-        ver = self.play_version.get()
-        inst = self.play_instance.get() or "Default"
-        acc_type = self.play_acc_type.get() or "cracked login"
-        user = self.play_username.get().strip()
-
-        if not user:
-            showerror("Account required", "Enter a username (or pick a saved account) before playing.")
-            return
-        if not ver or ver in ("No versions found", "No downloaded versions"):
-            showerror("Version required", "Select a version. Download it from the Game tab if it isn't installed yet.")
-            return
-
-        self.download_options.set(gtype)
-        self.versionsList.set(ver)
-        self.versions_map = getattr(self, "play_versions_map", {})
-        self.instance_var.set(inst)
-        self.acc_options.set(acc_type)
-        self.entry0.delete(0, "end")
-        self.entry0.insert(0, user)
-
-        data = load_settings()
-        data["last_game_type"] = gtype
-        data["last_version"] = ver
-        data["selected-instance"] = inst
-        data["selected_account"] = user
-        if self.play_skin_path:
-            data["selected_skin"] = os.path.basename(self.play_skin_path)
-        save_settings(data)
-        self.data = data
-        self.handle_run()
-
-    def _on_view_dashboard(self):
-        self._refresh_dashboard_stats()
-
-    def _on_view_launch(self):
-        try:
-            self._launch_fill_instances()
-            self._launch_fill_accounts()
-            self._launch_fill_skins()
-            self._launch_load_versions(self.play_gtype.get())
-        except Exception:
-            pass
-
-    def _on_view_accounts(self):
-        self._refresh_accounts()
-
-    def _build_dashboard_view(self):
-        v = self.views["dashboard"]
-        scroll = tk.Canvas(v, bg=_Design.BG, highlightthickness=0, bd=0)
-        scroll.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-        inner = tk.Frame(scroll, bg=_Design.BG)
-        scroll.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: scroll.configure(scrollregion=scroll.bbox("all")))
-        scroll.bind_all("<MouseWheel>", lambda e: scroll.yview_scroll(-1*(e.delta//120), "units"), add="+")
-
-        header = tk.Frame(inner, bg=_Design.BG)
-        header.pack(fill="x", pady=(0, _Design.SPACING_LG))
-        tk.Label(header, text="Dashboard", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 24, "bold")).pack(anchor="w")
-        tk.Label(header, text="Welcome back! Here's your Minecraft overview.", bg=_Design.BG, fg=_Design.FG_SECONDARY, font=("Segoe UI", 11)).pack(anchor="w", pady=(4, 0))
-
-        stats_grid = tk.Frame(inner, bg=_Design.BG)
-        stats_grid.pack(fill="x", pady=_Design.SPACING_MD)
-        for i in range(4): stats_grid.columnconfigure(i, weight=1)
-
-        self.stat_cards = {}
-        stats = [
-            ("🎮", "Installed Versions", "0", "versions"),
-            ("👤", "Saved Accounts", "0", "accounts"),
-            ("📦", "Installed Mods", "0", "mods"),
-            ("🖥", "Servers", "0", "servers"),
-        ]
-        for i, (icon, label, value, key) in enumerate(stats):
-            card = ModernCard(stats_grid, elevated=True, radius=_Design.RADIUS_LG)
-            card.grid(row=0, column=i, padx=_Design.SPACING_SM, pady=_Design.SPACING_SM, sticky="nsew")
-            tk.Label(card, text=icon, bg=_Design.BG_SECONDARY, fg=_Design.ACCENT, font=("Segoe UI", 20)).pack(pady=(_Design.SPACING_MD, 0))
-            val_lbl = tk.Label(card, text=value, bg=_Design.BG_SECONDARY, fg=_Design.FG, font=("Segoe UI", 28, "bold"))
-            val_lbl.pack()
-            tk.Label(card, text=label, bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 10)).pack(pady=(0, _Design.SPACING_MD))
-            self.stat_cards[key] = val_lbl
-
-        actions = tk.Frame(inner, bg=_Design.BG)
-        actions.pack(fill="x", pady=_Design.SPACING_LG)
-        tk.Label(actions, text="Quick Actions", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, _Design.SPACING_MD))
-        btn_row = tk.Frame(actions, bg=_Design.BG)
-        btn_row.pack(fill="x")
-        ModernButton(btn_row, "Launch Game", lambda: self._switch_view("game"), "success", "▶", w=180).pack(side="left", padx=(0, _Design.SPACING_SM))
-        ModernButton(btn_row, "Add Account", lambda: self._switch_view("accounts"), "primary", "+", w=180).pack(side="left", padx=(0, _Design.SPACING_SM))
-        ModernButton(btn_row, "Browse Mods", lambda: self._switch_view("mods"), "secondary", "📦", w=180).pack(side="left", padx=(0, _Design.SPACING_SM))
-        ModernButton(btn_row, "New Server", lambda: self._switch_view("server"), "ghost", "🖥", w=180).pack(side="left")
-
-        recent = tk.Frame(inner, bg=_Design.BG)
-        recent.pack(fill="x", pady=_Design.SPACING_LG)
-        tk.Label(recent, text="Recent Activity", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, _Design.SPACING_MD))
-        self.recent_list = tk.Frame(recent, bg=_Design.BG)
-        self.recent_list.pack(fill="x")
-
-    def _refresh_dashboard_stats(self):
-        try:
-            versions = len([d for d in os.listdir(os.path.join(self.mc_dir, "versions")) if os.path.isdir(os.path.join(self.mc_dir, "versions", d))])
-        except: versions = 0
-        try:
-            accounts = len([a for a in (self.data.get("User-info") or []) if isinstance(a, dict) and a.get("username")])
-        except: accounts = 0
-        try:
-            mods = len([f for f in os.listdir(os.path.join(self.mc_dir, "mods")) if f.endswith(".jar")]) if os.path.exists(os.path.join(self.mc_dir, "mods")) else 0
-        except: mods = 0
-        try:
-            servers = len([d for d in os.listdir(os.path.join(self.mc_dir, "servers")) if os.path.isdir(os.path.join(self.mc_dir, "servers", d))]) if os.path.exists(os.path.join(self.mc_dir, "servers")) else 0
-        except: servers = 0
-        if hasattr(self, "stat_cards"):
-            self.stat_cards["versions"].config(text=str(versions))
-            self.stat_cards["accounts"].config(text=str(accounts))
-            self.stat_cards["mods"].config(text=str(mods))
-            self.stat_cards["servers"].config(text=str(servers))
-
-    def _build_accounts_view(self):
-        v = self.views["accounts"]
-        header = tk.Frame(v, bg=_Design.BG)
-        header.pack(fill="x", padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-        tk.Label(header, text="Accounts", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 24, "bold")).pack(anchor="w")
-        tk.Label(header, text="Manage your Minecraft accounts", bg=_Design.BG, fg=_Design.FG_SECONDARY, font=("Segoe UI", 11)).pack(anchor="w", pady=(4, 0))
-
-        add_row = tk.Frame(v, bg=_Design.BG)
-        add_row.pack(fill="x", padx=_Design.SPACING_LG, pady=(0, _Design.SPACING_LG))
-        ModernButton(add_row, "Add Account", self._account_add_dialog, "primary", "+", w=180).pack(side="left")
-
-        self.accounts_canvas = tk.Canvas(v, bg=_Design.BG, highlightthickness=0, bd=0)
-        self.accounts_canvas.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=(0, _Design.SPACING_LG))
-        self.accounts_inner = tk.Frame(self.accounts_canvas, bg=_Design.BG)
-        self.accounts_canvas.create_window((0, 0), window=self.accounts_inner, anchor="nw")
-        self.accounts_inner.bind("<Configure>", lambda e: self.accounts_canvas.configure(scrollregion=self.accounts_canvas.bbox("all")))
-        self.accounts_canvas.bind_all("<MouseWheel>", self._accounts_mousewheel, add="+")
-        self._refresh_accounts()
-
-    def _build_game_view(self):
-        v = self.views["game"]
-        scroll = tk.Canvas(v, bg=_Design.BG, highlightthickness=0, bd=0)
-        scroll.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-        inner = tk.Frame(scroll, bg=_Design.BG)
-        scroll.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: scroll.configure(scrollregion=scroll.bbox("all")))
-        scroll.bind_all("<MouseWheel>", lambda e: scroll.yview_scroll(-1*(e.delta//120), "units"), add="+")
-
-        header = tk.Frame(inner, bg=_Design.BG)
-        header.pack(fill="x", pady=(0, _Design.SPACING_LG))
-        tk.Label(header, text="Game Setup", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 24, "bold")).pack(anchor="w")
-        tk.Label(header, text="Choose your game version, loader, and instance", bg=_Design.BG, fg=_Design.FG_SECONDARY, font=("Segoe UI", 11)).pack(anchor="w", pady=(4, 0))
-
-        row1 = tk.Frame(inner, bg=_Design.BG)
-        row1.pack(fill="x", pady=_Design.SPACING_MD)
-        row1.columnconfigure(0, weight=1)
-        row1.columnconfigure(1, weight=1)
-
-        loader_card = ModernCard(row1, elevated=True)
-        loader_card.grid(row=0, column=0, padx=(_Design.SPACING_SM, _Design.SPACING_SM//2), sticky="nsew")
-        tk.Label(loader_card, text="Game Type", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        self.selected_download = StringVar(value=(self.data.get("last_game_type") or "Vanilla"))
-        self.download_options = ttk.Combobox(loader_card, textvariable=self.selected_download, values=("Vanilla", "Forge", "NeoForge", "Fabric", "Quilt"), state="readonly", font=("Segoe UI", 11))
-        self.download_options.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        self.download_options.bind("<<ComboboxSelected>>", self._on_type_change)
-        _last_type = self.data.get("last_game_type") or "Vanilla"
-        _types = ("Vanilla", "Forge", "NeoForge", "Fabric", "Quilt")
-        if _last_type in _types: self.download_options.current(_types.index(_last_type))
-
-        version_card = ModernCard(row1, elevated=True)
-        version_card.grid(row=0, column=1, padx=(_Design.SPACING_SM//2, _Design.SPACING_SM), sticky="nsew")
-        tk.Label(version_card, text="Version", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        self.versionsList = ttk.Combobox(version_card, state="readonly", font=("Segoe UI", 11))
-        self.versionsList.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        self.versionsList.bind("<<ComboboxSelected>>", self._save_last_selection)
-        ModernButton(version_card, "+", self._add_custom_version, "ghost", "+", w=40).pack(anchor="e", padx=_Design.SPACING_MD, pady=(0, _Design.SPACING_MD))
-
-        row2 = tk.Frame(inner, bg=_Design.BG)
-        row2.pack(fill="x", pady=_Design.SPACING_MD)
-
-        inst_card = ModernCard(row2, elevated=True)
-        inst_card.pack(fill="x", pady=_Design.SPACING_MD)
-        tk.Label(inst_card, text="Instance", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        inst_row = tk.Frame(inst_card, bg=_Design.BG_SECONDARY)
-        inst_row.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        self.instance_var = StringVar(value=(self.data.get("selected-instance") or "Default"))
-        self.instance_options = ttk.Combobox(inst_row, textvariable=self.instance_var, values=("Default",), state="readonly", font=("Segoe UI", 11))
-        self.instance_options.pack(side="left", fill="x", expand=True, padx=(0, _Design.SPACING_SM))
-        self.instance_options.bind("<<ComboboxSelected>>", self._on_instance_change)
-        ModernButton(inst_row, "New", self._new_instance, "secondary", "+", w=100).pack(side="left", padx=(0, _Design.SPACING_SM))
-        ModernButton(inst_row, "Open Folder", self._open_instance_folder, "ghost", "📁", w=130).pack(side="left", padx=(0, _Design.SPACING_SM))
-        ModernButton(inst_row, "Delete", self._delete_instance, "danger", "🗑", w=100).pack(side="left")
-
-        folder_card = ModernCard(inner, elevated=True)
-        folder_card.pack(fill="x", pady=_Design.SPACING_LG)
-        tk.Label(folder_card, text="Minecraft Directory", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        folder_row = tk.Frame(folder_card, bg=_Design.BG_SECONDARY)
-        folder_row.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        self.path_var = StringVar(value=self.mc_dir)
-        ModernInput(folder_row, textvariable=self.path_var).pack(side="left", fill="x", expand=True, padx=(0, _Design.SPACING_SM))
-        ModernButton(folder_row, "Browse", self.browse_folder, "secondary", "📁", w=130).pack(side="left")
-
-        action_row = tk.Frame(inner, bg=_Design.BG)
-        action_row.pack(fill="x", pady=_Design.SPACING_XL)
-        ModernButton(action_row, "Download", self.handle_download, "primary", "⬇", w=200, h=48, font_size=13).pack(side="left", padx=(0, _Design.SPACING_MD))
-        ModernButton(action_row, "Play", self.handle_run, "success", "▶", w=200, h=48, font_size=13).pack(side="left")
-
-    def _build_mods_view(self):
-        v = self.views["mods"]
-        header = tk.Frame(v, bg=_Design.BG)
-        header.pack(fill="x", padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-        tk.Label(header, text="Mod Manager", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 24, "bold")).pack(anchor="w")
-        ModernButton(header, "Open Mod Downloader", self.open_mods_window, "primary", "⬇", w=220).pack(anchor="e")
-
-        self.mods_list = tk.Frame(v, bg=_Design.BG)
-        self.mods_list.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=(0, _Design.SPACING_LG))
-
-    def _build_server_view(self):
-        v = self.views["server"]
-        self._build_server_page_in(v)
-
-    def _build_settings_view(self):
-        v = self.views["settings"]
-        scroll = tk.Canvas(v, bg=_Design.BG, highlightthickness=0, bd=0)
-        scroll.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-        inner = tk.Frame(scroll, bg=_Design.BG)
-        scroll.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: scroll.configure(scrollregion=scroll.bbox("all")))
-        scroll.bind_all("<MouseWheel>", lambda e: scroll.yview_scroll(-1*(e.delta//120), "units"), add="+")
-
-        header = tk.Frame(inner, bg=_Design.BG)
-        header.pack(fill="x", pady=(0, _Design.SPACING_LG))
-        tk.Label(header, text="Settings", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 24, "bold")).pack(anchor="w")
-        tk.Label(header, text="Configure your launcher preferences", bg=_Design.BG, fg=_Design.FG_SECONDARY, font=("Segoe UI", 11)).pack(anchor="w", pady=(4, 0))
-
-        perf_card = ModernCard(inner, elevated=True)
-        perf_card.pack(fill="x", pady=_Design.SPACING_MD)
-        tk.Label(perf_card, text="Performance", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        self.fps_var = StringVar(value="selected" if self.data.get("Fps-Boost") else "deselected")
-        ttk.Checkbutton(perf_card, text="FPS Boost (optimized JVM flags)", variable=self.fps_var, onvalue="selected", offvalue="deselected").pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_SM, _Design.SPACING_MD))
-        self.light_var = StringVar(value="selected" if self.data.get("Light-Mode", LOW_END) else "deselected")
-        ttk.Checkbutton(perf_card, text="Low resource mode (disable background)", variable=self.light_var, onvalue="selected", offvalue="deselected").pack(anchor="w", padx=_Design.SPACING_MD, pady=(0, _Design.SPACING_MD))
-
-        ram_card = ModernCard(inner, elevated=True)
-        ram_card.pack(fill="x", pady=_Design.SPACING_MD)
-        tk.Label(ram_card, text="RAM Allocation", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        try: total_ram = float(str(self.data["PC-info"][0]["Total-Ram"]).replace("GB", "").strip()) * 1000
-        except: total_ram = float(TOTAL_RAM_MB)
-        self.ram_var = DoubleVar(value=self.data.get("allocated_ram") or default_ram)
-        ram_row = tk.Frame(ram_card, bg=_Design.BG_SECONDARY)
-        ram_row.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        ModernSlider(ram_row, from_=512, to=max(1024, total_ram), variable=self.ram_var, command=self._on_ram_change, height=8).pack(side="left", fill="x", expand=True, padx=(0, _Design.SPACING_MD))
-        self.ram_lbl = tk.Label(ram_row, text=f"{int(self.ram_var.get())} MB", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 10))
-        self.ram_lbl.pack(side="right")
-
-        jvm_card = ModernCard(inner, elevated=True)
-        jvm_card.pack(fill="x", pady=_Design.SPACING_MD)
-        tk.Label(jvm_card, text="JVM Arguments", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        tk.Label(jvm_card, text="Extra flags passed to Java (e.g. -XX:+UseG1GC)", bg=_Design.BG_SECONDARY, fg=_Design.FG_MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(0, _Design.SPACING_SM))
-        self.jvm_var = StringVar(value=self.data.get("jvm-args") or "")
-        ModernInput(jvm_card, textvariable=self.jvm_var).pack(fill="x", padx=_Design.SPACING_MD, pady=(0, _Design.SPACING_MD))
-
-        dir_card = ModernCard(inner, elevated=True)
-        dir_card.pack(fill="x", pady=_Design.SPACING_MD)
-        tk.Label(dir_card, text="Game Directory", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        dir_row = tk.Frame(dir_card, bg=_Design.BG_SECONDARY)
-        dir_row.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        self.settings_path_var = StringVar(value=self.data.get("Minecraft-home", ""))
-        ModernInput(dir_row, textvariable=self.settings_path_var).pack(side="left", fill="x", expand=True, padx=(0, _Design.SPACING_SM))
-        ModernButton(dir_row, "Browse", lambda: self.settings_path_var.set(filedialog.askdirectory() or self.settings_path_var.get()), "secondary", "📁", w=110).pack(side="left")
-
-        ModernButton(inner, "Save Settings", self._save_settings, "success", "✓", w=200, h=44, font_size=12).pack(pady=_Design.SPACING_XL)
-
-    def _on_ram_change(self, v=None):
-        if hasattr(self, "ram_lbl"): self.ram_lbl.config(text=f"{int(float(self.ram_var.get()))} MB")
-
-    def _save_settings(self):
-        self.data["Minecraft-home"] = self.settings_path_var.get().strip()
-        self.data["Fps-Boost"] = self.fps_var.get() == "selected"
-        self.data["Light-Mode"] = self.light_var.get() == "selected"
-        self.data["allocated_ram"] = float(self.ram_var.get())
-        self.data["jvm-args"] = self.jvm_var.get().strip() or None
-        save_settings(self.data)
-        self.path_var.set(self.data["Minecraft-home"])
-        self.mc_dir = self.data["Minecraft-home"]
-        self.light = self.data["Light-Mode"]
-        showinfo("Saved", "Settings saved. Restart for full effect.")
-
-    def _draw_background(self, file=None):
-        if not hasattr(self, "main_container"):
-            return
-        use_bg = (not self.light) and (not LOW_END) and self.W >= 640
-        img = None
-        fname = file or self._current_slide()
-        if use_bg and fname:
-            try:
-                from PIL import Image
-                p = os.path.join("img", fname)
-                if os.path.isfile(p):
-                    img = Image.open(p).convert("RGB")
-            except Exception:
-                img = None
-        if img is not None:
-            try:
-                from PIL import Image, ImageTk
-                iw, ih = img.size
-                scale = max(self.W / max(1, iw), self.H / max(1, ih))
-                nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
-                resized = img.resize((nw, nh))
-                left = max(0, (nw - self.W) // 2)
-                top = max(0, (nh - self.H) // 2)
-                resized = resized.crop((left, top, min(nw, left + self.W), min(nh, top + self.H)))
-                base = Image.new("RGB", (self.W, self.H), (10, 10, 10))
-                blended = Image.blend(base, resized, 0.5)
-                self._bg_tk = ImageTk.PhotoImage(blended)
-                if not hasattr(self, "_bg_label"):
-                    self._bg_label = tk.Label(self.main_container, image=self._bg_tk)
-                    self._bg_label.place(x=0, y=0, relwidth=1, relheight=1)
-                    self._bg_label.lower()
-                else:
-                    self._bg_label.config(image=self._bg_tk)
-                return
-            except Exception:
-                import traceback
-                traceback.print_exc()
-            try:
-                self.bg_img = PhotoImage(file=os.path.join("img", fname))
-                if not hasattr(self, "_bg_label"):
-                    self._bg_label = tk.Label(self.main_container, image=self.bg_img)
-                    self._bg_label.place(x=0, y=0, relwidth=1, relheight=1)
-                    self._bg_label.lower()
-                else:
-                    self._bg_label.config(image=self.bg_img)
-            except Exception:
-                import traceback
-                traceback.print_exc()
-
-    def _slide_files(self):
-        try:
-            return sorted(f for f in os.listdir("img")
-                          if f.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")))
-        except Exception:
-            return []
-
-    def _current_slide(self):
-        files = self._slide_files()
-        if not files:
+    def exec_module(self, module):
+        code = compile(self.source, "<" + module.__name__ + ">", "exec")
+        exec(code, module.__dict__)
+
+
+class BundleFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        entry = MODULES.get(fullname)
+        if entry is None:
             return None
-        idx = getattr(self, "_slide_idx", 0) % len(files)
-        return files[idx]
+        is_package, source = entry
+        spec = importlib.util.spec_from_loader(fullname, BundleLoader(source), is_package=is_package)
+        if is_package:
+            spec.submodule_search_locations = []
+        return spec
 
-    def _slideshow_tick(self):
-        files = self._slide_files()
-        if len(files) > 1 and not self.light and not LOW_END:
-            self._slide_idx = (getattr(self, "_slide_idx", -1) + 1) % len(files)
-            self._draw_background()
-        if len(files) > 1:
-            self.window.after(12000, self._slideshow_tick)
 
-    def _account_add_dialog(self):
-        win = tk.Toplevel(self.window)
-        win.title("Add Account")
-        win.geometry("400x350")
-        win.configure(bg=_Design.BG)
-        win.transient(self.window)
-        win.grab_set()
-        try: win.iconbitmap("icon.ico")
-        except: pass
+def run():
+    sys.meta_path.insert(0, BundleFinder())
+    from spark_launcher.ui.app import main
+    return main()
 
-        tk.Label(win, text="Add Account", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 16, "bold")).pack(pady=(_Design.SPACING_LG, _Design.SPACING_SM), padx=_Design.SPACING_LG, anchor="w")
-        tk.Label(win, text="Choose account type and enter credentials", bg=_Design.BG, fg=_Design.FG_SECONDARY).pack(anchor="w", padx=_Design.SPACING_LG)
-
-        card = ModernCard(win, elevated=True)
-        card.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-
-        tk.Label(card, text="Account Type", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        auth_var = StringVar(value="cracked login")
-        ttk.Combobox(card, textvariable=auth_var, values=("cracked login", "ely_by login"), state="readonly", font=("Segoe UI", 11)).pack(fill="x", padx=_Design.SPACING_MD, pady=(_Design.SPACING_SM, _Design.SPACING_MD))
-
-        tk.Label(card, text="Username", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        user_entry = ModernInput(card, placeholder="Username")
-        user_entry.pack(fill="x", padx=_Design.SPACING_MD, pady=(_Design.SPACING_SM, _Design.SPACING_MD))
-
-        tk.Label(card, text="Password (optional for cracked)", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY, font=("Segoe UI", 9)).pack(anchor="w", padx=_Design.SPACING_MD, pady=(_Design.SPACING_MD, 0))
-        pass_entry = ModernInput(card, placeholder="Password", show="•")
-        pass_entry.pack(fill="x", padx=_Design.SPACING_MD, pady=(_Design.SPACING_SM, _Design.SPACING_MD))
-
-        def do_add():
-            u = user_entry.get_value()
-            p = pass_entry.get_value()
-            a = auth_var.get()
-            if not u:
-                showerror("Error", "Username required")
-                return
-            _accs = [a for a in (self.data.get("User-info") or []) if isinstance(a, dict) and a.get("username")]
-            _accs.append({"username": u, "AUTH_TYPE": a, "UUID": str(uuid.uuid4())})
-            self.data["User-info"] = _accs
-            save_settings(self.data)
-            self.username = u
-            win.destroy()
-            self._refresh_accounts()
-
-        btn_row = tk.Frame(card, bg=_Design.BG_SECONDARY)
-        btn_row.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-        ModernButton(btn_row, "Cancel", win.destroy, "ghost", "✕", w=100).pack(side="right", padx=(_Design.SPACING_SM, 0))
-        ModernButton(btn_row, "Add", do_add, "success", "✓", w=100).pack(side="right")
-
-    def _build_server_page_in(self, parent):
-        header = tk.Frame(parent, bg=_Design.BG)
-        header.pack(fill="x", padx=_Design.SPACING_LG, pady=_Design.SPACING_LG)
-        tk.Label(header, text="Server Manager", bg=_Design.BG, fg=_Design.FG, font=("Segoe UI", 24, "bold")).pack(anchor="w")
-        ModernButton(header, "Create Server", self._srv_open_create, "primary", "+", w=180).pack(anchor="e")
-
-        self.server_content = tk.Frame(parent, bg=_Design.BG)
-        self.server_content.pack(fill="both", expand=True, padx=_Design.SPACING_LG, pady=(0, _Design.SPACING_LG))
-        self._srv_render_page_new()
-
-    def _srv_render_page_new(self):
-        for w in self.server_content.winfo_children():
-            w.destroy()
-        servers = self._list_servers()
-        if not servers:
-            empty = ModernCard(self.server_content, elevated=True)
-            empty.pack(fill="both", expand=True, padx=_Design.SPACING_XL, pady=_Design.SPACING_XL)
-            body = tk.Frame(empty, bg=_Design.BG_SECONDARY)
-            body.place(relx=0.5, rely=0.5, anchor="center")
-            tk.Label(body, text="🖥", bg=_Design.BG_SECONDARY, fg=_Design.ACCENT, font=("Segoe UI", 48)).pack(pady=(0, _Design.SPACING_MD))
-            tk.Label(body, text="No Servers Yet", bg=_Design.BG_SECONDARY, fg=_Design.FG, font=("Segoe UI", 16, "bold")).pack()
-            tk.Label(body, text="Click \"Create Server\" to host your first Minecraft server", bg=_Design.BG_SECONDARY, fg=_Design.FG_SECONDARY).pack(pady=(_Design.SPACING_SM, 0))
-            ModernButton(body, "Create Server", self._srv_open_create, "primary", "+", w=200).pack(pady=(_Design.SPACING_MD, 0))
-            return
-
-        list_frame = tk.Frame(self.server_content, bg=_Design.BG)
-        list_frame.pack(fill="both", expand=True)
-        canvas = tk.Canvas(list_frame, bg=_Design.BG, highlightthickness=0)
-        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        inner = tk.Frame(canvas, bg=_Design.BG)
-        canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(-1*(e.delta//120), "units"), add="+")
-
-        for s in servers:
-            card = ModernCard(inner, elevated=True)
-            card.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_SM)
-            row = tk.Frame(card, bg=_Design.BG_SECONDARY)
-            row.pack(fill="x", padx=_Design.SPACING_MD, pady=_Design.SPACING_MD)
-            tk.Label(row, text=s, bg=_Design.BG_SECONDARY, fg=_Design.FG, font=("Segoe UI", 12, "bold")).pack(side="left")
-            ModernButton(row, "Start", lambda n=s: self._srv_start_server(n), "success", "▶", w=100).pack(side="right", padx=(_Design.SPACING_SM, 0))
-            ModernButton(row, "Manage", lambda n=s: self._srv_manage_server(n), "secondary", "⚙", w=100).pack(side="right")
-
-    def _on_window_resize(self, event):
-        if event.widget is not self.window:
-            return
-        if getattr(self, "_rz_fast_job", None):
-            try:
-                self.window.after_cancel(self._rz_fast_job)
-            except Exception:
-                pass
-        if getattr(self, "_resize_job", None):
-            try:
-                self.window.after_cancel(self._resize_job)
-            except Exception:
-                pass
-                                                                         
-        self._rz_fast_job = self.window.after(25, self._relayout)
-        self._resize_job = self.window.after(180, self._relayout)
-
-    def _relayout(self):
-        self._resize_job = None
-        self._draw_background()
-
-    def _build_console(self):
-        self.console_win = None
-        self.console_text = None
-
-    def _toggle_console(self):
-        if self.console_visible:
-            if self.console_win is not None:
-                try:
-                    self.console_win.destroy()
-                except Exception:
-                    pass
-            self.console_win = None
-            self.console_text = None
-            self.console_visible = False
-            try:
-                self.console_btn.config(fg=self.muted)
-            except Exception:
-                pass
-            return
-        win = tk.Toplevel(self.window)
-        win.title("Console")
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = min(680, sw - 60), min(420, sh - 80)
-        win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
-        win.configure(bg=self.card)
-        win.minsize(360, 240)
-        try:
-            win.iconbitmap("icon.ico")
-        except Exception:
-            pass
-        header = tk.Frame(win, bg=self.card)
-        header.pack(fill="x", padx=8, pady=(6, 2))
-        tk.Label(header, text="CONSOLE", font=self.f_tiny, bg=self.card, fg=self.muted).pack(side="left")
-        clear_b = tk.Label(header, text="Clear", font=self.f_tiny, bg=self.card, fg=self.accent, cursor="hand2")
-        clear_b.pack(side="right")
-        clear_b.bind("<Button-1>", lambda e: self._console_clear())
-        body = tk.Frame(win, bg=self.card)
-        body.pack(fill="both", expand=True, padx=(8, 6), pady=(0, 6))
-        self.console_text = tk.Text(
-            body, bg="#0d0f12", fg="#c9d4e3",
-            font=("Consolas", max(7, self._fs(9))),
-            state="disabled", bd=0, highlightthickness=0, wrap="word"
-        )
-        c_scroll = ttk.Scrollbar(body, orient="vertical", command=self.console_text.yview)
-        self.console_text.configure(yscrollcommand=c_scroll.set)
-        self.console_text.tag_configure("err", foreground="#ff6b6b")
-        self.console_text.tag_configure("warn", foreground="#fbbf24")
-        self.console_text.tag_configure("info", foreground="#6da2ff")
-        c_scroll.pack(side="right", fill="y")
-        self.console_text.pack(side="left", fill="both", expand=True)
-        self.console_text.config(state="normal")
-        for line in self.console_lines[-500:]:
-            self.console_text.insert("end", line + "\n", self._line_tag(line) or ())
-        self.console_text.see("end")
-        self.console_text.config(state="disabled")
-
-        def on_close():
-            self.console_win = None
-            self.console_text = None
-            self.console_visible = False
-            try:
-                self.console_btn.config(fg=self.muted)
-            except Exception:
-                pass
-            win.destroy()
-
-        win.protocol("WM_DELETE_WINDOW", on_close)
-        self.console_win = win
-        self.console_visible = True
-        self.console_btn.config(fg=self.accent)
-
-    def _console_clear(self):
-        self.console_lines.clear()
-        if self.console_text is not None:
-            try:
-                self.console_text.config(state="normal")
-                self.console_text.delete("1.0", "end")
-                self.console_text.config(state="disabled")
-            except Exception:
-                self.console_text = None
-
-    @staticmethod
-    def _line_tag(text):
-        low = text.lower()
-        if "exception" in low or "error" in low or "crash" in low or "fatal" in low:
-            return "err"
-        if "warn" in low:
-            return "warn"
-        if text.startswith("[Spark-Launcher]") or text.startswith("[download]"):
-            return "info"
-        return None
-
-    def _console_write(self, text, tag=None):
-        self.console_lines.append(text)
-        if len(self.console_lines) > 4000:
-            del self.console_lines[:1500]
-        self.console_queue.put((text, tag))
-
-    def _console_pump(self):
-        try:
-            while True:
-                text, tag = self.console_queue.get_nowait()
-                if self.console_text is None:
-                    continue
-                try:
-                    self.console_text.config(state="normal")
-                    line_tag = tag if tag is not None else self._line_tag(text)
-                    self.console_text.insert("end", text + "\n", line_tag or ())
-                    line_count = int(self.console_text.index("end-1c").split(".")[0])
-                    if line_count > 2500:
-                        self.console_text.delete("1.0", f"{line_count - 2000}.0")
-                    self.console_text.see("end")
-                    self.console_text.config(state="disabled")
-                except Exception:
-                    self.console_text = None
-        except queue.Empty:
-            pass
-        if getattr(self, "_dl_active", False):
-            try:
-                if self._dl_max > 0:
-                    if str(self.progress_bar.cget("mode")) != "determinate":
-                        self.progress_bar.stop()
-                        self.progress_bar.config(mode="determinate")
-                    self.progress_bar.config(maximum=self._dl_max, value=self._dl_value)
-                    self.progress_lbl.config(text=f"{min(100, int(100 * self._dl_value / self._dl_max))}%")
-                else:
-                    if str(self.progress_bar.cget("mode")) != "indeterminate":
-                        self.progress_bar.config(mode="indeterminate", maximum=100)
-                        self.progress_bar.start(12)
-                    self.progress_lbl.config(text="...")
-            except Exception:
-                pass
-        self.window.after(120, self._console_pump)
-
-    def _dl_start(self):
-        self._dl_active = True
-        self._dl_value = 0
-        self._dl_max = 0
-        self._keep_hidden.discard(self.progress_bar)
-        self._keep_hidden.discard(self.progress_lbl)
-        try:
-            self.progress_bar.stop()
-            self.progress_bar.config(mode="determinate", value=0)
-            self.progress_bar.place(relx=0.2, rely=0.3, relwidth=0.6, height=12)
-            self.progress_lbl.place(relx=0.85, rely=0.3)
-            self.progress_lbl.config(text="0%")
-        except Exception:
-            pass
-
-    def _dl_finish(self):
-        self._dl_active = False
-        self._keep_hidden.update({self.progress_bar, self.progress_lbl})
-        try:
-            self.progress_bar.stop()
-            self.progress_bar.place_forget()
-            self.progress_lbl.place_forget()
-        except Exception:
-            pass
-
-    def _console_progress(self, value, total):
-        if not total:
-            return
-        pct = int(100 * value / total)
-        if pct != self._last_dl_pct and pct % 5 == 0:
-            self._last_dl_pct = pct
-            self._console_write(f"[download] {'█' * (pct // 5)}{'-' * (20 - pct // 5)} {pct}%")
-
-                               
-    def _after_game_exit(self, code, detected):
-        self._mc_proc = None
-        if code == 0:
-            self.status_dot.config(fg=self.green)
-            self.status_lbl.config(text="Game closed")
-            return
-        self.status_dot.config(fg=self.red)
-        self.status_lbl.config(text=f"Game crashed (exit code {code})")
-        self._open_crash_assistant(code, detected)
-
-    def _find_crash_text(self):
-        game_dir = getattr(self, "_last_game_dir", None) or self._target_dir()
-        cr_dir = os.path.join(game_dir, "crash-reports")
-        best = None
-        best_mtime = self._launch_time - 5
-        try:
-            for f in os.listdir(cr_dir):
-                if f.endswith(".txt"):
-                    p = os.path.join(cr_dir, f)
-                    m = os.path.getmtime(p)
-                    if m >= best_mtime and (best is None or m > os.path.getmtime(best)):
-                        best = p
-        except Exception:
-            pass
-        if best:
-            try:
-                with open(best, encoding="utf-8", errors="replace") as f:
-                    return f.read(), best
-            except Exception:
-                pass
-        lp = os.path.join(game_dir, "logs", "latest.log")
-        if os.path.exists(lp):
-            try:
-                with open(lp, encoding="utf-8", errors="replace") as f:
-                    return f.read()[-20000:], lp
-            except Exception:
-                pass
-        return "\n".join(self.console_lines[-400:]), None
-
-    def _analyze_crash(self, text):
-        t = text or ""
-        lower = t.lower()
-        key_lines = []
-        mods = []
-
-        def add_mod(name, strict=True):
-            name = str(name).strip().strip("'\"").strip()
-            if not name or len(name) < 2:
-                return
-            if not strict:
-                skip = ("forge", "fabric-loader", "quilt-loader", "neoforge", "minecraft", "authlib", "installer", "client-extra", "java")
-                if any(s in name.lower() for s in skip):
-                    return
-            if name.lower() not in [m.lower() for m in mods]:
-                mods.append(name)
-
-        for m in re.finditer(r"(?im)Mod File:\s*(\S+)", t):
-            add_mod(m.group(1))
-        for m in re.finditer(r"(?im)Missing Mods?:\s*(.+)$", t):
-            for part in re.split(r"[,;\[\]]", m.group(1)):
-                add_mod(part)
-        for m in re.finditer(r"(?im)^\s*-\s*(?:mod\s+)?['\"]?([\w\-.]+\.jar)", t):
-            add_mod(m.group(1))
-        for m in re.finditer(r"(?im)\bmod\s+'([^']+)'", t):
-            add_mod(m.group(1))
-        if not mods:
-            for m in re.finditer(r"\b([\w\-.]{3,}\.jar)\b", t):
-                add_mod(m.group(1), strict=False)
-
-        for m in re.finditer(r"(?im)^.*(?:Mod File:|Incompatible mods|Incompatible mod set|Missing or unsupported mandatory dependencies|ModResolutionException|Missing Mods:|caused by:).*$", t):
-            line = m.group(0).strip()
-            if line and line not in key_lines and len(key_lines) < 12:
-                key_lines.append(line[:220])
-
-        if any(s in lower for s in ("incompatible mods found", "incompatible mod set", "modresolutionexception", "missing or unsupported mandatory dependencies")):
-            cause = "Mod incompatibility / missing dependency"
-            advice = "Mods conflict or a required dependency is missing. Remove or update the mods listed below."
-        elif "missing mods" in lower or "missing mandatory dependencies" in lower:
-            cause = "Missing mod dependency"
-            advice = "Install the missing mods listed below (or remove the mods that require them)."
-        elif "unsupportedclassversionerror" in lower or "has been compiled by a more recent version" in lower:
-            cause = "Wrong Java version"
-            advice = "This version needs a different Java release. Install the required Java version and make sure it is the one on PATH."
-        elif "outofmemoryerror" in lower or "could not reserve enough space for object heap" in lower:
-            cause = "Out of memory"
-            advice = "The JVM ran out of memory. Try a different RAM allocation in Settings (higher for heavy modpacks, lower if you use 32-bit Java)."
-        elif "opengl" in lower and ("pixel format" in lower or "1282" in t or "driver" in lower):
-            cause = "Graphics / OpenGL problem"
-            advice = "Update your graphics drivers, and try disabling shaders or high-resource packs."
-        elif "failed to download" in lower or "checksum" in lower or "invalid sha1" in lower:
-            cause = "Corrupted download"
-            advice = "A game file failed verification. Press Download for this version again to repair the broken files."
-        elif "could not find or load main class" in lower:
-            cause = "Corrupted installation"
-            advice = "The version's main class is missing. Re-install this version with the Download button."
-        else:
-            cause = "Unknown crash"
-            advice = "No known pattern matched. Check the key error lines and the full crash report below."
-
-        if not key_lines:
-            for line in t.splitlines():
-                if re.search(r"(?i)(exception|caused by|error)", line):
-                    clean = line.strip()
-                    if clean and clean not in key_lines and len(key_lines) < 12:
-                        key_lines.append(clean[:220])
-
-        return {"cause": cause, "advice": advice, "mods": mods[:12], "key_lines": key_lines}
-
-    def _open_crash_assistant(self, code, detected):
-        text, report_path = self._find_crash_text()
-        res = self._analyze_crash(text)
-        L = self
-        win = tk.Toplevel(self.window)
-        win.title("Crash Assistant")
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = min(560, sw - 40), min(560, sh - 60)
-        win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
-        win.configure(bg=L.bg)
-        try:
-            win.iconbitmap("icon.ico")
-        except Exception:
-            pass
-        win.transient(self.window)
-        win.grab_set()
-
-        tk.Label(win, text="Crash Assistant", font=L.f_title, bg=L.bg, fg=L.fg).pack(pady=(12, 2), anchor="w", padx=18)
-        tk.Frame(win, bg=L.red, height=3, bd=0, width=L._x(46)).pack(anchor="w", padx=18, pady=(2, 8))
-
-        cause_card = RoundedFrame(win, L.card, L.border, radius=16, surround=L.bg)
-        cause_card.pack(fill="x", padx=18)
-        inner = tk.Frame(cause_card, bg=L.card)
-        inner.pack(fill="x", padx=12, pady=10)
-        tk.Label(inner, text="LIKELY CAUSE", font=L.f_tiny, bg=L.card, fg=L.muted).pack(anchor="w")
-        tk.Label(inner, text=res["cause"], font=L.f_btn, bg=L.card, fg=L.red, wraplength=ww - 60, justify="left").pack(anchor="w")
-        tk.Label(inner, text=res["advice"], font=L.f_small, bg=L.card, fg=L.fg, wraplength=ww - 60, justify="left").pack(anchor="w", pady=(6, 0))
-
-        if res["mods"]:
-            tk.Label(win, text=f"MODS DETECTED IN CRASH · {len(res['mods'])}", font=L.f_tiny, bg=L.bg, fg=L.muted).pack(anchor="w", padx=18, pady=(12, 4))
-            mod_card = RoundedFrame(win, L.card, L.border, radius=16, surround=L.bg)
-            mod_card.pack(fill="x", padx=18)
-            mod_inner = tk.Frame(mod_card, bg=L.card)
-            mod_inner.pack(fill="x", padx=10, pady=8)
-            for m in res["mods"]:
-                tk.Label(mod_inner, text=f"•  {m}", font=L.f_small, bg=L.card, fg="#fbbf24", anchor="w").pack(anchor="w")
-
-        tk.Label(win, text="KEY ERROR LINES", font=L.f_tiny, bg=L.bg, fg=L.muted).pack(anchor="w", padx=18, pady=(12, 4))
-        key_card = RoundedFrame(win, L.card, L.border, radius=16, surround=L.bg)
-        key_card.pack(fill="both", expand=True, padx=18)
-        key_text = tk.Text(
-            key_card, bg="#0d0f12", fg="#c9d4e3", font=("Consolas", max(7, L._fs(9))),
-            state="disabled", bd=0, highlightthickness=0, wrap="word"
-        )
-        key_text.pack(fill="both", expand=True, padx=6, pady=6)
-        key_text.config(state="normal")
-        if res["key_lines"]:
-            for line in res["key_lines"]:
-                key_text.insert("end", line + "\n", "err" if "exception" in line.lower() or "caused by" in line.lower() else ())
-        else:
-            key_text.insert("end", "(no matching lines found)", "warn")
-        key_text.config(state="disabled")
-
-        btns = tk.Frame(win, bg=L.bg)
-        btns.pack(fill="x", padx=18, pady=12)
-        if report_path and os.path.exists(report_path):
-            def open_report():
-                try:
-                    os.startfile(report_path)
-                except Exception:
-                    pass
-            L._button(btns, "Open Crash Report", open_report, L.accent, L.accent_hover, L.f_small, h=30, radius=12).pack(side="left", padx=(0, 6))
-        def open_logs():
-            folder = os.path.join(getattr(L, "_last_game_dir", None) or L._target_dir(), "logs")
-            if not os.path.isdir(folder):
-                folder = getattr(L, "_last_game_dir", None) or L._target_dir()
-            try:
-                os.startfile(folder)
-            except Exception:
-                pass
-        L._button(btns, "Open Logs Folder", open_logs, L.gray_btn, L.gray_hover, L.f_small, h=30, radius=12).pack(side="left", padx=(0, 6))
-        analysis = f"Cause: {res['cause']}\n{res['advice']}\nMods: {', '.join(res['mods']) or 'none detected'}"
-        def copy_analysis():
-            win.clipboard_clear()
-            win.clipboard_append(analysis)
-        L._button(btns, "Copy Analysis", copy_analysis, L.gray_btn, L.gray_hover, L.f_small, h=30, radius=12).pack(side="left", padx=(0, 6))
-        L._button(btns, "Close", win.destroy, L.gray_btn, L.gray_hover, L.f_small, h=30, radius=12).pack(side="right")
-
-    @staticmethod
-    def _version_sort_key(v):
-        s = str(v)
-        mc, _, build = s.partition("-")
-        try:
-            mcp = [int(x) for x in re.findall(r"\d+", mc)]
-        except Exception:
-            mcp = []
-        try:
-            bp = [int(x) for x in re.findall(r"\d+", build)]
-        except Exception:
-            bp = []
-        return (mcp, bp)
-
-    def _load_vanilla_versions(self):
-        self.status_lbl.config(text="Loading versions...")
-        def work():
-            versions = []
-            vmap = {}
-            target = self._target_dir()
-            try:
-                available = minecraft_launcher_lib.utils.get_available_versions(target)
-            except Exception:
-                available = [{"type": "release", "id": "1.20.1"}]
-            try:
-                vdir = os.path.join(target, "versions")
-                installed_ids = {
-                    name for name in os.listdir(vdir)
-                    if os.path.isfile(os.path.join(vdir, name, name + ".json"))
-                }
-            except Exception:
-                installed_ids = set()
-            if getattr(self, "installed_only", None) is not None and self.installed_only.get() == "selected":
-                available = [i for i in available if i.get("id") in installed_ids]
-            for i in available:
-                label = f'{i["type"]} {i["id"]}'
-                versions.append(label)
-                vmap[label] = i["id"]
-                                                                       
-            for vid in sorted(installed_ids - set(vmap.values())):
-                label = f"custom {vid}"
-                versions.append(label)
-                vmap[label] = vid
-            def apply():
-                if self.download_options.get() != "Vanilla":
-                    return
-                self.versions = versions
-                self.versions_map = vmap
-                self.versionsList["values"] = versions or ["No downloaded versions"]
-                if versions:
-                    self._select_last_version(versions)
-                else:
-                    self.versionsList.set("No downloaded versions")
-                self.status_lbl.config(text="Ready")
-            self.window.after(0, apply)
-        Thread(target=work, daemon=True).start()
-
-    def _load_forge_versions(self):
-        self.status_lbl.config(text="Loading Forge versions...")
-        def work():
-            try:
-                lst = sorted(
-                    minecraft_launcher_lib.forge.list_forge_versions(),
-                    key=self._version_sort_key, reverse=True
-                )
-            except Exception:
-                lst = []
-            def apply():
-                if self.download_options.get() != "Forge":
-                    return
-                self.versionsList["values"] = lst or ["No Forge versions found"]
-                if lst:
-                    self._select_last_version(lst)
-                else:
-                    self.versionsList.set("No Forge versions found")
-                self.status_lbl.config(text="Ready")
-            self.window.after(0, apply)
-        Thread(target=work, daemon=True).start()
-
-    def _load_fabric_versions(self):
-        self.status_lbl.config(text="Loading Fabric versions...")
-        def work():
-            try:
-                lst = sorted(
-                    get_stable_minecraft_versions(),
-                    key=self._version_sort_key, reverse=True
-                )
-            except Exception:
-                lst = []
-            def apply():
-                if self.download_options.get() != "Fabric":
-                    return
-                self.versionsList["values"] = lst or ["No Fabric versions found"]
-                if lst:
-                    self._select_last_version(lst)
-                else:
-                    self.versionsList.set("No Fabric versions found")
-                self.status_lbl.config(text="Ready")
-            self.window.after(0, apply)
-        Thread(target=work, daemon=True).start()
-
-    def _load_neoforge_versions(self):
-        self.status_lbl.config(text="Loading NeoForge versions...")
-        def work():
-            try:
-                nf = mod_loader.Neoforge()
-                lst = sorted(
-                    nf.get_minecraft_versions(True),
-                    key=self._version_sort_key, reverse=True
-                )
-            except Exception:
-                lst = []
-            def apply():
-                if self.download_options.get() != "NeoForge":
-                    return
-                self.versionsList["values"] = lst or ["No NeoForge versions found"]
-                if lst:
-                    self._select_last_version(lst)
-                else:
-                    self.versionsList.set("No NeoForge versions found")
-                self.status_lbl.config(text="Ready")
-            self.window.after(0, apply)
-        Thread(target=work, daemon=True).start()
-
-    def _load_quilt_versions(self):
-        self.status_lbl.config(text="Loading Quilt versions...")
-        def work():
-            try:
-                lst = sorted(
-                    quilt.get_stable_minecraft_versions(),
-                    key=self._version_sort_key, reverse=True
-                )
-            except Exception:
-                lst = []
-            def apply():
-                if self.download_options.get() != "Quilt":
-                    return
-                self.versionsList["values"] = lst or ["No Quilt versions found"]
-                if lst:
-                    self._select_last_version(lst)
-                else:
-                    self.versionsList.set("No Quilt versions found")
-                self.status_lbl.config(text="Ready")
-            self.window.after(0, apply)
-        Thread(target=work, daemon=True).start()
-
-    def _save_last_selection(self, event=None):
-        try:
-            data = load_settings()
-            data["last_game_type"] = self.download_options.get()
-            data["last_version"] = self.versionsList.get()
-            save_settings(data)
-            self.data = data
-        except Exception:
-            pass
-
-    def _select_last_version(self, versions):
-        last = None
-        try:
-            last = (self.data or {}).get("last_version")
-        except Exception:
-            pass
-        if last and versions and last in list(versions):
-            try:
-                self.versionsList.current(list(versions).index(last))
-                return
-            except Exception:
-                pass
-        if versions:
-            self.versionsList.current(0)
-
-    def _on_type_change(self, event=None):
-        t = self.download_options.get()
-        try:
-            data = load_settings()
-            data["last_game_type"] = t
-            save_settings(data)
-            self.data = data
-        except Exception:
-            pass
-        mb = getattr(self, "mods_btn", None)
-        if mb is not None:
-            if t == "Vanilla":
-                self._keep_hidden.add(mb)
-                try:
-                    mb.place_forget()
-                except Exception:
-                    pass
-            else:
-                self._keep_hidden.discard(mb)
-                try:
-                    mb.place(x=self._x(self._resolve("col2")), y=self._y(298),
-                             width=self._x(300), height=self._y(36))
-                except Exception:
-                    pass
-        ic = getattr(self, "installed_chk", None)
-        if ic is not None:
-            if t in ("Forge", "NeoForge", "Fabric", "Quilt"):
-                ic.configure(state="disabled")
-            else:
-                ic.configure(state="normal")
-        if t == "Forge":
-            self._load_forge_versions()
-        elif t == "NeoForge":
-            self._load_neoforge_versions()
-        elif t == "Fabric":
-            self._load_fabric_versions()
-        elif t == "Quilt":
-            self._load_quilt_versions()
-        else:
-            self._keep_hidden.discard("installed_chk")
-            self._load_vanilla_versions()
-
-    def _add_custom_version(self):
-        src = filedialog.askdirectory(title="Pick a version folder (contains Name.jar + Name.json)")
-        if not src:
-            return
-        try:
-            jars = [f[:-4] for f in os.listdir(src) if f.lower().endswith(".jar")]
-        except Exception as e:
-            showerror("Error", str(e))
-            return
-        candidates = [j for j in jars if os.path.isfile(os.path.join(src, j + ".json"))]
-        if not candidates:
-            showerror("Error", "No valid version found in that folder.\nA custom version needs Name.jar and Name.json with the same name.")
-            return
-        name = candidates[0]
-        dst = os.path.join(self._target_dir(), "versions", name)
-        try:
-            os.makedirs(dst, exist_ok=True)
-            shutil.copy2(os.path.join(src, name + ".jar"), os.path.join(dst, name + ".jar"))
-            shutil.copy2(os.path.join(src, name + ".json"), os.path.join(dst, name + ".json"))
-        except Exception as e:
-            showerror("Error", str(e))
-            return
-        self._console_write(f"[Spark-Launcher] Added custom version: {name}", "info")
-        showinfo("Version added", f"'{name}' was added to '{os.path.basename(self._target_dir())}'.")
-        self._load_vanilla_versions()
-
-    def browse_folder(self):
-        path = filedialog.askdirectory(title="Select Minecraft Folder", initialdir=self.path_var.get() or currn_dir)
-        if path:
-            norm = os.path.normpath(path)
-            inst_root = os.path.normpath(os.path.join(self.mc_dir, "instances"))
-            if norm == inst_root or norm.startswith(inst_root + os.sep):
-                showerror("Error", "That folder is inside your instances directory.\nSelect your main .minecraft folder instead — instances are managed in the Instance section.")
-                return
-            self.path_var.set(path)
-            self.mc_dir = path
-            self.data = load_settings()
-            self.data["Minecraft-home"] = path
-            save_settings(self.data)
-            self.status_lbl.config(text=f"Folder: {path}")
-            self._refresh_instances()
-            self._load_vanilla_versions()
-
-                         
-    def _instances_dir(self):
-        base = self.path_var.get() if getattr(self, "path_var", None) else None
-        return os.path.join(base or self.mc_dir, "instances")
-
-    def _list_instances(self):
-        root = self._instances_dir()
-        out = []
-        try:
-            for name in os.listdir(root):
-                p = os.path.join(root, name)
-                if os.path.isdir(p) and os.path.isdir(os.path.join(p, "versions")):
-                    out.append(name)
-        except Exception:
-            pass
-        return sorted(out, key=str.lower)
-
-    def _target_dir(self):
-        name = self.instance_var.get() if getattr(self, "instance_var", None) else "Default"
-        if name and name != "Default":
-            return os.path.join(self._instances_dir(), name)
-        base = self.path_var.get() if getattr(self, "path_var", None) else None
-        return base or self.mc_dir
-
-    def _update_chip(self):
-        if hasattr(self, "instance_chip"):
-            try:
-                self.instance_chip.config(text=f"◈  {self.instance_var.get()}")
-            except Exception:
-                pass
-
-    def _refresh_instances(self):
-        if not hasattr(self, "instance_options"):
-            return
-        vals = ["Default"] + self._list_instances()
-        self.instance_options["values"] = vals
-        if self.instance_var.get() not in vals:
-            self.instance_var.set("Default")
-        try:
-            self.instance_options.current(vals.index(self.instance_var.get()))
-        except Exception:
-            pass
-        self._update_chip()
-        if getattr(self, "play_instance_cb", None):
-            try:
-                self._launch_fill_instances()
-            except Exception:
-                pass
-
-    def _on_instance_change(self, event=None):
-        data = load_settings()
-        data["selected-instance"] = self.instance_var.get()
-        save_settings(data)
-        self.status_lbl.config(text=f"Instance: {self.instance_var.get()}")
-        self._update_chip()
-        self._load_vanilla_versions()
-
-    def _new_instance(self):
-        name = simpledialog.askstring("New Instance", "Instance name:", parent=self.window)
-        if not name:
-            return
-        name = name.strip().strip('"')
-        if not name or name in (".", "..") or name.endswith(".") or any(c in name for c in '\\/:*?"<>|'):
-            showerror("Error", "Invalid instance name.")
-            return
-        p = os.path.join(self._instances_dir(), name)
-        try:
-            for sub in ("versions", "saves", "mods", "resourcepacks", "screenshots"):
-                os.makedirs(os.path.join(p, sub), exist_ok=True)
-        except Exception as e:
-            showerror("Error", str(e))
-            return
-        self._refresh_instances()
-        self.instance_var.set(name)
-        self._on_instance_change()
-        self._console_write(f"[Spark-Launcher] Created instance: {name}", "info")
-
-    def _open_instance_folder(self):
-        p = self._target_dir()
-        try:
-            os.makedirs(p, exist_ok=True)
-            os.startfile(p)
-        except Exception as e:
-            showerror("Error", str(e))
-
-    def _delete_instance(self):
-        name = self.instance_var.get()
-        if not name or name == "Default":
-            showerror("Error", "Select an instance to delete (Default cannot be deleted).")
-            return
-        if askquestion("Delete Instance", f"Delete instance '{name}' and ALL of its files?") != "yes":
-            return
-        try:
-            shutil.rmtree(os.path.join(self._instances_dir(), name), ignore_errors=True)
-        except Exception as e:
-            showerror("Error", str(e))
-            return
-        self._console_write(f"[Spark-Launcher] Deleted instance: {name}", "info")
-        self.instance_var.set("Default")
-        self._refresh_instances()
-        self._on_instance_change()
-
-                            
-    _SERVER_SOFTWARE = {
-        "Vanilla": {"id": "vanilla", "cls": "Vanilla", "desc": "The official Mojang server", "color": "#8a93a6"},
-        "Paper": {"id": "paper", "cls": "Plugins", "desc": "Plugin server — high performance (Bukkit/Spigot plugins)", "color": "#22c55e"},
-        "Purpur": {"id": "purpur", "cls": "Plugins", "desc": "Plugin server — Paper fork with extra features", "color": "#22c55e"},
-        "Fabric": {"id": "fabric", "cls": "Modded", "desc": "Modded server — runs Fabric mods", "color": "#f59e0b"},
-        "Forge": {"id": "forge", "cls": "Modded", "desc": "Modded server — runs Forge mods", "color": "#f59e0b"},
-        "Velocity": {"id": "velocity", "cls": "Proxy", "desc": "Proxy — links multiple servers together (no MC version needed)", "color": "#4f8cff"},
-        "Custom": {"id": "custom", "cls": "Custom", "desc": "Bring your own server jar (Mohist, Arclight, ...)", "color": "#a78bfa"},
-    }
-
-    def _servers_dir(self):
-        base = self.path_var.get() if getattr(self, "path_var", None) else None
-        return os.path.join(base or self.mc_dir, "servers")
-
-    def _list_servers(self):
-        root = self._servers_dir()
-        out = []
-        try:
-            for name in os.listdir(root):
-                if os.path.isfile(os.path.join(root, name, "server_meta.json")):
-                    out.append(name)
-        except Exception:
-            pass
-        return sorted(out, key=str.lower)
-
-    def _srv_dir(self, name):
-        return os.path.join(self._servers_dir(), name)
-
-    def _srv_meta_load(self, d):
-        try:
-            with open(os.path.join(d, "server_meta.json"), encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-
-    def _srv_meta_save(self, d, meta):
-        with open(os.path.join(d, "server_meta.json"), "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
-
-    def _lan_ip(self):
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            s.close()
-            return ip
-        except Exception:
-            try:
-                return socket.gethostbyname(socket.gethostname())
-            except Exception:
-                return "127.0.0.1"
-
-    def _srv_buffer(self):
-        if not hasattr(self, "_srv_buffers"):
-            self._srv_buffers = {}
-        return self._srv_buffers.setdefault(self._srv_selected, [])
-
-    @staticmethod
-    def _srv_line_tag(line):
-        low = line.lower()
-        if "error" in low or "exception" in low or "warn" in low and "error" in low:
-            return "err"
-        if line.startswith("[Spark-Launcher]"):
-            return "info"
-        return None
-
-    def _srv_on_select(self, event=None):
-        sel = self.srv_list.curselection()
-        if sel:
-            self._srv_selected = self.srv_list.get(sel[0])
-            self._srv_render_page_new()
-
-    def _srv_open_create(self):
-        win = tk.Toplevel(self.window)
-        win.title("Add Server")
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = min(480, sw - 40), min(560, sh - 60)
-        win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
-        win.configure(bg=self.bg)
-        win.transient(self.window)
-        win.grab_set()
-        try:
-            win.iconbitmap("icon.ico")
-        except Exception:
-            pass
-
-        tk.Label(win, text="Add Server", font=self.f_title, bg=self.bg, fg=self.fg).pack(pady=(12, 2), anchor="w", padx=18)
-        tk.Frame(win, bg=self.accent, height=3, bd=0, width=self._x(46)).pack(anchor="w", padx=18, pady=(2, 6))
-
-        def card(title):
-            outer = tk.Frame(win, bg=self.bg)
-            outer.pack(fill="x", padx=18, pady=(8, 0))
-            tk.Label(outer, text=title, font=self.f_tiny, bg=self.bg, fg=self.muted).pack(anchor="w", pady=(0, 4))
-            box = tk.Frame(outer, bg=self.card, bd=0, highlightthickness=1, highlightbackground=self.border)
-            box.pack(fill="x")
-            inner = tk.Frame(box, bg=self.card)
-            inner.pack(fill="x", padx=12, pady=10)
-            return inner
-
-        c1 = card("SERVER NAME")
-        name_var = StringVar()
-        self._entry(c1, textvariable=name_var, font=self.f_small).pack(fill="x", ipady=5)
-
-        c2 = card("SERVER SOFTWARE")
-        soft_var = StringVar(value="Paper")
-        soft_cb = ttk.Combobox(c2, textvariable=soft_var,
-                               values=tuple(self._SERVER_SOFTWARE.keys()), state="readonly")
-        soft_cb.pack(fill="x")
-        class_lbl = tk.Label(c2, text="", font=self.f_small, bg=self.card, fg=self.muted)
-        class_lbl.pack(anchor="w", pady=(4, 0))
-
-        c2b = card("VERSION")
-        ver_var = StringVar(value="Loading...")
-        ver_cb = ttk.Combobox(c2b, textvariable=ver_var, values=("Loading...",), state="readonly")
-        ver_cb.pack(fill="x")
-        jar_row = tk.Frame(c2b, bg=self.card)
-        self._srv_custom_jar = None
-        jar_lbl = tk.Label(jar_row, text="No jar selected", font=self.f_tiny, bg=self.card, fg=self.muted)
-        jar_lbl.pack(side="left", fill="x", expand=True)
-
-        def pick_jar():
-            p = filedialog.askopenfilename(title="Pick your server jar",
-                                           filetypes=[("Server jar", "*.jar"), ("All files", "*.*")])
-            if p:
-                self._srv_custom_jar = p
-                jar_lbl.config(text=os.path.basename(p), fg=self.fg)
-        self._button(jar_row, "Browse jar", pick_jar, self.accent, self.accent_hover, self.f_tiny, w=84, h=26, radius=12).pack(side="left", padx=(6, 0))
-
-        def load_versions():
-            sid = self._SERVER_SOFTWARE[soft_var.get()]["id"]
-            def work():
-                vs = []
-                try:
-                    if sid in ("vanilla", "fabric"):
-                        vs = [v["id"] for v in SESSION.get(
-                            "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json",
-                            timeout=20).json()["versions"] if v.get("type") == "release"]
-                    elif sid in ("paper", "velocity"):
-                        proj = "paper" if sid == "paper" else "velocity"
-                        data = SESSION.get(f"https://fill.papermc.io/v3/projects/{proj}",
-                                           timeout=20, headers=self._MODRINTH_UA).json()
-                        vs = []
-                        for group, lst in (data.get("versions") or {}).items():
-                            if isinstance(lst, list):
-                                vs.extend(lst)
-                            else:
-                                vs.append(group)
-                        vs = sorted(set(vs), key=self._version_sort_key, reverse=True)
-                    elif sid == "purpur":
-                        vs = list(reversed(SESSION.get(
-                            "https://api.purpurmc.org/v2/purpur", timeout=20).json()["versions"]))
-                    elif sid == "forge":
-                        entries = minecraft_launcher_lib.forge.list_forge_versions()
-                        seen = []
-                        for e in entries:
-                            mc = e.split("-", 1)[0]
-                            if mc not in seen:
-                                seen.append(mc)
-                        vs = sorted(seen, key=self._version_sort_key, reverse=True)
-                    elif sid == "velocity":
-                        data = SESSION.get("https://fill.papermc.io/v3/projects/velocity",
-                                           timeout=20, headers=self._MODRINTH_UA).json()
-                        vs = []
-                        for group, lst in (data.get("versions") or {}).items():
-                            if isinstance(lst, list):
-                                vs.extend(lst)
-                            else:
-                                vs.append(group)
-                        vs = sorted(set(vs), key=self._version_sort_key, reverse=True)
-                except Exception:
-                    vs = []
-
-                def apply():
-                    try:
-                        if not win.winfo_exists():
-                            return
-                        if vs:
-                            ver_cb["values"] = vs
-                            ver_var.set(vs[0])
-                        else:
-                            ver_cb["values"] = ["Failed to load"]
-                            ver_var.set("Failed to load")
-                    except Exception:
-                        pass
-                self.window.after(0, apply)
-            Thread(target=work, daemon=True).start()
-
-        def on_software(evt=None):
-            info = self._SERVER_SOFTWARE[soft_var.get()]
-            class_lbl.config(text=f"{info['cls'].upper()}  —  {info['desc']}", fg=info["color"])
-            if info["id"] == "custom":
-                ver_cb.configure(state="disabled")
-                ver_var.set("any")
-                jar_row.pack(fill="x", pady=(4, 0))
-            else:
-                ver_cb.configure(state="readonly")
-                jar_row.pack_forget()
-                load_versions()
-
-        soft_cb.bind("<<ComboboxSelected>>", on_software)
-        on_software()
-
-        c3 = card("RAM")
-        try:
-            total_ram = float(TOTAL_RAM_MB)
-        except Exception:
-            total_ram = 8192
-        ram_var = DoubleVar(value=min(2048, total_ram // 2))
-        ram_lbl = tk.Label(c3, text=f"{int(ram_var.get())} MB", font=self.f_small, bg=self.card, fg=self.muted)
-        ModernSlider(c3, from_=512, to=max(1024, total_ram), variable=ram_var,
-                     command=lambda v: ram_lbl.config(text=f"{int(float(v))} MB"), height=8).pack(fill="x", pady=(4, 0))
-        ram_lbl.pack()
-
-        c4 = card("JVM ARGUMENTS")
-        jvm_var = StringVar()
-        self._entry(c4, textvariable=jvm_var, font=self.f_small).pack(fill="x", ipady=5)
-
-        c5 = card("GAME RULES")
-        row5 = tk.Frame(c5, bg=self.card)
-        row5.pack(fill="x")
-        tk.Label(row5, text="Max players", font=self.f_small, bg=self.card, fg=self.fg).pack(side="left")
-        mp_var = StringVar(value="20")
-        mp_entry = self._entry(row5, textvariable=mp_var, font=self.f_small, width=6)
-        mp_entry.pack(side="left", padx=(8, 18), ipady=3)
-        tk.Label(row5, text="Port", font=self.f_small, bg=self.card, fg=self.fg).pack(side="left")
-        port_var = StringVar(value="25565")
-        self._entry(row5, textvariable=port_var, font=self.f_small, width=7).pack(side="left", padx=(8, 0), ipady=3)
-        online_var = StringVar(value="selected")
-        ttk.Checkbutton(
-            c5, text="Online mode (premium accounts only — untick to allow cracked players)",
-            variable=online_var, onvalue="selected", offvalue="deselected"
-        ).pack(anchor="w", pady=(8, 0))
-
-        def do_create():
-            name = name_var.get().strip().strip('"')
-            if not name or name in (".", "..") or name.endswith(".") or any(c in name for c in '\\/:*?"<>|'):
-                showerror("Error", "Invalid server name.")
-                return
-            version = ver_var.get()
-            soft_info = self._SERVER_SOFTWARE[soft_var.get()]
-            if soft_info["id"] == "custom":
-                if not self._srv_custom_jar or not os.path.isfile(self._srv_custom_jar):
-                    showerror("Error", "Pick your server jar file first.")
-                    return
-            elif not version or version in ("Loading...", "Failed to load"):
-                showerror("Error", "Pick a version.")
-                return
-            try:
-                max_players = max(1, int(mp_var.get()))
-                port = int(port_var.get())
-            except Exception:
-                showerror("Error", "Max players and port must be numbers.")
-                return
-            d = self._srv_dir(name)
-            if os.path.exists(d):
-                showerror("Error", f"A server named '{name}' already exists.")
-                return
-            soft_info = self._SERVER_SOFTWARE[soft_var.get()]
-            meta = {
-                "name": name,
-                "software": soft_info["id"],
-                "software_cls": soft_info["cls"],
-                "version": "custom" if soft_info["id"] == "custom" else version,
-                "ram": int(float(ram_var.get())),
-                "jvm": jvm_var.get().strip(),
-                "max_players": max_players,
-                "port": port,
-                "online_mode": online_var.get() == "selected",
-            }
-            try:
-                os.makedirs(d, exist_ok=True)
-                if soft_info["id"] == "custom":
-                    shutil.copy2(self._srv_custom_jar, os.path.join(d, "server.jar"))
-                self._srv_meta_save(d, meta)
-            except Exception as e:
-                showerror("Error", str(e))
-                return
-            self._srv_selected = name
-            self._console_write(f"[server] Created server '{name}' ({version})", "info")
-            win.destroy()
-            self._srv_render_page_new()
-            self._srv_download_jar_async(d, meta)
-
-        self._button(win, "CREATE SERVER", do_create, self.green, self.green_hover, ("Segoe UI", 11, "bold"), h=38, radius=12).pack(fill="x", padx=18, pady=14)
-
-    def _srv_download_jar_async(self, d, meta):
-        def work():
-            try:
-                self._srv_download_jar(d, meta)
-            except Exception as e:
-                self._console_write(f"[server] Download failed: {e}", "err")
-        Thread(target=work, daemon=True).start()
-
-    def _srv_download_jar(self, d, meta):
-        import minecraft_launcher_lib._helper as _h
-        sid = meta.get("software", "vanilla")
-        jar = os.path.join(d, "server.jar")
-        if os.path.isfile(jar) and sid != "forge":
-            return
-        if sid == "forge" and (meta.get("forge_args_file") or meta.get("launch_jar")):
-            return
-        if sid == "custom":
-            return
-        cb = {"setStatus": lambda s: self._console_write(f"[server] {s}", "info")}
-        if sid == "vanilla":
-            version = meta.get("version")
-            self._console_write(f"[server] Downloading Vanilla server jar {version}...", "info")
-            manifest = SESSION.get("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json", timeout=20).json()
-            vurl = None
-            for v in manifest.get("versions", []):
-                if v.get("id") == version:
-                    vurl = v.get("url")
-                    break
-            if not vurl:
-                raise Exception(f"Version {version} not found")
-            info = SESSION.get(vurl, timeout=20).json()
-            dl = (info.get("downloads") or {}).get("server")
-            if not dl:
-                raise Exception(f"No server jar available for {version}")
-            _h.download_file(dl["url"], jar, callback=cb, sha1=dl.get("sha1"))
-        elif sid == "paper":
-            v = meta["version"]
-            builds = SESSION.get(f"https://fill.papermc.io/v3/projects/paper/versions/{v}/builds",
-                                 timeout=20, headers=self._MODRINTH_UA).json()
-            b = max(builds, key=lambda x: x.get("id", 0))
-            app = b["downloads"].get("server:default") or next(iter(b["downloads"].values()))
-            self._console_write(f"[server] Downloading Paper {v} build {b['id']}...", "info")
-            _h.download_file(app["url"], jar, callback=cb)
-            self._verify_sha256(jar, (app.get("checksums") or {}).get("sha256"))
-        elif sid == "purpur":
-            v = meta["version"]
-            info = SESSION.get(f"https://api.purpurmc.org/v2/purpur/{v}", timeout=20).json()
-            b = info["builds"]["latest"]
-            self._console_write(f"[server] Downloading Purpur {v} build {b}...", "info")
-            _h.download_file(f"https://api.purpurmc.org/v2/purpur/{v}/{b}/download", jar, callback=cb)
-        elif sid == "fabric":
-            v = meta["version"]
-            loaders = SESSION.get(f"https://meta.fabricmc.net/v2/versions/loader/{v}", timeout=20).json()
-            loader = loaders[0]["loader"]["version"]
-            inst = SESSION.get("https://meta.fabricmc.net/v2/versions/installer", timeout=20).json()
-            installer = inst[0]["version"]
-            url = f"https://meta.fabricmc.net/v2/versions/loader/{v}/{loader}/{installer}/server/jar"
-            self._console_write(f"[server] Downloading Fabric server {v} (loader {loader})...", "info")
-            _h.download_file(url, jar, callback=cb)
-        elif sid == "velocity":
-            v = meta["version"]
-            builds = SESSION.get(f"https://fill.papermc.io/v3/projects/velocity/versions/{v}/builds",
-                                 timeout=20, headers=self._MODRINTH_UA).json()
-            b = max(builds, key=lambda x: x.get("id", 0))
-            app = b["downloads"].get("server:default") or next(iter(b["downloads"].values()))
-            self._console_write(f"[server] Downloading Velocity {v} build {b['id']}...", "info")
-            _h.download_file(app["url"], jar, callback=cb)
-            self._verify_sha256(jar, (app.get("checksums") or {}).get("sha256"))
-        elif sid == "forge":
-            self._srv_install_forge(d, meta, cb)
-        self._console_write("[server] Server software ready", "info")
-
-    @staticmethod
-    def _verify_sha256(path, expected):
-        if not expected:
-            return
-        import hashlib
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        if h.hexdigest() != expected:
-            os.remove(path)
-            raise Exception("Downloaded file failed its sha256 check — it was removed, try again.")
-
-    def _srv_install_forge(self, d, meta, cb):
-        import minecraft_launcher_lib._helper as _h
-        entry = meta.get("version")
-        installer_url = f"https://maven.minecraftforge.net/net/minecraftforge/forge/{entry}/forge-{entry}-installer.jar"
-        inst_path = os.path.join(d, "forge-installer.jar")
-        self._console_write(f"[server] Downloading Forge installer {entry}...", "info")
-        _h.download_file(installer_url, inst_path, callback=cb)
-        self._java_preflight(entry.split("-", 1)[0])
-        self._console_write("[server] Running Forge installer (this can take a few minutes)...", "info")
-        r = subprocess.run(["java", "-jar", inst_path, "--installServer", d], cwd=d,
-                           capture_output=True, text=True, timeout=3600)
-        out = (r.stdout or "") + (r.stderr or "")
-        if r.returncode != 0:
-            raise Exception(f"Forge installer failed:\n{out.strip()[-500:]}")
-        for line in out.splitlines()[-5:]:
-            if line.strip():
-                self._console_write(f"[server] {line.strip()}", "info")
-        prefer = "win_args.txt" if os.name == "nt" else "unix_args.txt"
-        args_file = None
-        universal = None
-        for root, dirs, files in os.walk(d):
-            for f in files:
-                if args_file is None and f in (prefer, "win_args.txt", "unix_args.txt"):
-                    args_file = os.path.relpath(os.path.join(root, f), d).replace(os.sep, "/")
-                if universal is None and f.endswith(".jar") and "universal" in f:
-                    universal = f
-            if args_file:
-                break
-        meta["forge_args_file"] = args_file
-        meta["launch_jar"] = universal
-        self._srv_meta_save(d, meta)
-        if not args_file and not universal:
-            raise Exception("Forge install finished but no launch method was found")
-        self._console_write("[server] Forge installed successfully", "info")
-
-    def _srv_write_props(self, d, meta):
-        p = os.path.join(d, "server.properties")
-        managed = {
-            "online-mode": "true" if meta.get("online_mode") else "false",
-            "max-players": str(meta.get("max_players", 20)),
-            "server-port": str(meta.get("port", 25565)),
-            "motd": f"{meta.get('name', 'Spark-Launcher')} — Spark-Launcher server",
-        }
-        lines = []
-        if os.path.isfile(p):
-            with open(p, encoding="utf-8", errors="replace") as f:
-                lines = f.read().splitlines()
-        seen = set()
-        out = []
-        for ln in lines:
-            k = ln.split("=", 1)[0] if "=" in ln else None
-            if k in managed:
-                out.append(f"{k}={managed[k]}")
-                seen.add(k)
-            else:
-                out.append(ln)
-        for k, v in managed.items():
-            if k not in seen:
-                out.append(f"{k}={v}")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
-
-    def _srv_toggle_server(self):
-        if self._srv_status in ("online", "starting"):
-            self._srv_stop()
-        else:
-            self._srv_start()
-
-    def _srv_delete_server(self):
-        name = self._srv_selected
-        if not name:
-            return
-        if self._srv_status in ("online", "starting"):
-            showerror("Error", "Stop the server before deleting it.")
-            return
-        if askquestion("Delete Server", f"Delete server '{name}' and ALL of its files?\n(worlds, configs, mods — this cannot be undone)") != "yes":
-            return
-        d = self._srv_dir(name)
-        try:
-            shutil.rmtree(d, ignore_errors=True)
-        except Exception as e:
-            showerror("Error", str(e))
-            return
-        self._console_write(f"[server] Deleted server '{name}'", "info")
-        self._srv_selected = None
-        self._srv_render_page_new()
-
-    def _srv_set_status(self, state):
-        self._srv_status = state
-        try:
-            self.srv_dot.config(fg={"online": self.green, "starting": "#fbbf24"}.get(state, self.red))
-            self.srv_status_lbl.config(text=state.upper())
-            running = state in ("online", "starting")
-            self.srv_toggle.text = "■  STOP" if running else "▶  START"
-            self.srv_toggle.bg = self.red if running else self.green
-            self.srv_toggle.hover = self.red_hover if running else self.green_hover
-            self.srv_toggle._paint(self.srv_toggle.bg)
-        except Exception:
-            pass
-
-    def _srv_preload_vanilla(self, d, meta):
-\
-                                                                            
-        import minecraft_launcher_lib._helper as _h
-        version = meta.get("version")
-        cache_dir = os.path.join(d, "cache")
-        target = os.path.join(cache_dir, f"mojang_{version}.jar")
-        if os.path.isfile(target):
-            return
-        manifest = SESSION.get("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json", timeout=20).json()
-        vurl = None
-        for v in manifest.get("versions", []):
-            if v.get("id") == version:
-                vurl = v.get("url")
-                break
-        if not vurl:
-            return
-        info = SESSION.get(vurl, timeout=20).json()
-        dl = (info.get("downloads") or {}).get("server")
-        if not dl:
-            return
-        self._console_write(f"[server] Pre-downloading vanilla jar (needed for {meta.get('software')} patching)...", "info")
-        os.makedirs(cache_dir, exist_ok=True)
-        _h.download_file(dl["url"], target, callback={"setStatus": lambda s: self._console_write(f"[server] {s}", "info")}, sha1=dl.get("sha1"))
-
-    def _srv_start(self):
-        if self._srv_proc or not self._srv_selected:
-            return
-        d = self._srv_dir(self._srv_selected)
-        meta = self._srv_meta_load(d)
-        self._srv_set_status("starting")
-
-        def work():
-            try:
-                sid = meta.get("software", "vanilla")
-                jar = os.path.join(d, "server.jar")
-                if not os.path.isfile(jar) or sid == "forge":
-                    self._srv_download_jar(d, meta)
-                if sid in ("paper", "purpur"):
-                    self._srv_preload_vanilla(d, meta)
-                if sid != "velocity":
-                    self._srv_write_props(d, meta)
-                    eula = os.path.join(d, "eula.txt")
-                    if not os.path.isfile(eula):
-                        with open(eula, "w") as f:
-                            f.write("eula=true\n")
-                        self._console_write("[server] eula.txt accepted automatically", "info")
-                ram = int(meta.get("ram") or 2048)
-                cmd = ["java", f"-Xmx{ram}M", f"-Xms{max(512, ram // 2)}M"]
-                jvm = str(meta.get("jvm") or "").strip()
-                if jvm:
-                    cmd += jvm.split()
-                if sid == "forge" and meta.get("forge_args_file"):
-                    cmd += [f"@{meta['forge_args_file']}", "nogui"]
-                elif sid == "forge" and meta.get("launch_jar"):
-                    cmd += ["-jar", meta["launch_jar"], "nogui"]
-                elif sid == "velocity":
-                    cmd += ["-jar", "server.jar"]
-                elif sid == "custom":
-                    cmd += ["-jar", "server.jar"]
-                else:
-                    cmd += ["-jar", "server.jar", "nogui"]
-                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-                proc = subprocess.Popen(
-                    cmd, cwd=d, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1,
-                    creationflags=creationflags
-                )
-                self._srv_proc = proc
-                for line in proc.stdout:
-                    self._srv_q.put(line.rstrip("\r\n"))
-                code = proc.wait()
-                self._srv_proc = None
-                self._srv_players.clear()
-                self._srv_q.put(f"[Spark-Launcher] Server stopped (exit code {code})")
-                self.window.after(0, lambda: self._srv_set_status("offline"))
-            except Exception as e:
-                self._srv_q.put(f"[Spark-Launcher] Error: {e}")
-                self.window.after(0, lambda: self._srv_set_status("offline"))
-
-        Thread(target=work, daemon=True).start()
-
-    def _srv_stop(self):
-        if not self._srv_proc:
-            return
-        try:
-            self._srv_proc.stdin.write("stop\n")
-            self._srv_proc.stdin.flush()
-            self._console_write("[server] Stopping server...", "info")
-        except Exception:
-            self._srv_proc.kill()
-
-    def _srv_send(self):
-        cmd_text = self.srv_cmd_var.get().strip()
-        if not cmd_text or not self._srv_proc:
-            return
-        try:
-            self._srv_proc.stdin.write(cmd_text + "\n")
-            self._srv_proc.stdin.flush()
-            self.srv_cmd_var.set("")
-        except Exception as e:
-            showerror("Error", f"Could not send command: {e}")
-
-    def _srv_pump(self):
-        try:
-            while True:
-                line = self._srv_q.get_nowait()
-                buf = self._srv_buffer()
-                buf.append(line)
-                if len(buf) > 1500:
-                    del buf[:500]
-                try:
-                    if hasattr(self, "srv_console_text") and self.srv_console_text.winfo_exists():
-                        self.srv_console_text.config(state="normal")
-                        self.srv_console_text.insert("end", line + "\n", self._srv_line_tag(line))
-                        self.srv_console_text.see("end")
-                        self.srv_console_text.config(state="disabled")
-                except Exception:
-                    pass
-                m = re.search(r"([A-Za-z0-9_]{3,16}) joined the game", line)
-                if m:
-                    self._srv_players.add(m.group(1))
-                    self._srv_update_players()
-                m = re.search(r"\[connected player\] ([A-Za-z0-9_]{3,16})", line)
-                if m:
-                    self._srv_players.add(m.group(1))
-                    self._srv_update_players()
-                m = re.search(r"([A-Za-z0-9_]{3,16})(?: left the game| lost connection| has disconnected)", line)
-                if m:
-                    self._srv_players.discard(m.group(1))
-                    self._srv_update_players()
-                if "Done (" in line:
-                    self._srv_set_status("online")
-        except queue.Empty:
-            pass
-        self.window.after(150, self._srv_pump)
-
-    def _srv_update_players(self):
-        try:
-            if hasattr(self, "srv_players_list") and self.srv_players_list.winfo_exists():
-                self.srv_players_list.delete(0, "end")
-                for p in sorted(self._srv_players):
-                    self.srv_players_list.insert("end", p)
-            if hasattr(self, "srv_players_list") and self.srv_players_list.winfo_exists():
-                parent = self.srv_players_list.master
-                for w in parent.winfo_children():
-                    if isinstance(w, tk.Label) and w.cget("text").startswith("PLAYERS"):
-                        w.config(text=f"PLAYERS ONLINE · {len(self._srv_players)}")
-        except Exception:
-            pass
-
-                                   
-    def _fm_refresh(self):
-        try:
-            if not hasattr(self, "srv_files_list") or not self.srv_files_list.winfo_exists():
-                return
-            self.srv_files_list.delete(0, "end")
-            d = self._fm_path
-            if not d or not os.path.isdir(d):
-                return
-            root = os.path.normpath(self._srv_dir(self._srv_selected))
-            if os.path.normpath(d) != root:
-                self.srv_files_list.insert("end", "📁  ..")
-            entries = sorted(os.listdir(d), key=str.lower)
-            for name in entries:
-                if name.endswith(".spark-part"):
-                    continue
-                if os.path.isdir(os.path.join(d, name)):
-                    self.srv_files_list.insert("end", f"📁  {name}")
-            for name in entries:
-                if os.path.isfile(os.path.join(d, name)):
-                    self.srv_files_list.insert("end", f"📄  {name}")
-        except Exception:
-            pass
-
-    def _fm_navigate(self):
-        sel = self.srv_files_list.curselection()
-        if not sel:
-            return
-        item = self.srv_files_list.get(sel[0])
-        name = item[3:].strip() if item.startswith(("📁", "📄")) else item
-        d = self._fm_path
-        if name == "..":
-            self._fm_up()
-            return
-        p = os.path.join(d, name)
-        if os.path.isdir(p):
-            self._fm_path = p
-            self._fm_refresh()
-
-    def _fm_up(self):
-        root = os.path.normpath(self._srv_dir(self._srv_selected))
-        d = os.path.normpath(self._fm_path or root)
-        if d != root and d.startswith(root):
-            self._fm_path = os.path.dirname(d)
-            self._fm_refresh()
-
-    def _fm_delete(self):
-        sel = self.srv_files_list.curselection()
-        if not sel:
-            return
-        item = self.srv_files_list.get(sel[0])
-        name = item[3:].strip() if item.startswith(("📁", "📄")) else item
-        if name == "..":
-            return
-        p = os.path.join(self._fm_path, name)
-        if askquestion("Delete", f"Delete '{name}'?") != "yes":
-            return
-        try:
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                os.remove(p)
-            self._fm_refresh()
-        except Exception as e:
-            showerror("Error", str(e))
-
-    def _fm_open(self):
-        try:
-            os.startfile(self._fm_path)
-        except Exception as e:
-            showerror("Error", str(e))
-
-                              
-    _LOADER_IDS = {"Forge": "forge", "NeoForge": "neoforge", "Fabric": "fabric", "Quilt": "quilt"}
-    _MODRINTH_UA = {"User-Agent": "Spark-Launcher/1.0 (minecraft instance launcher)"}
-
-    def _loader_id(self):
-        return self._LOADER_IDS.get(self.download_options.get())
-
-    def _current_mc_version(self):
-        v = self.versionsList.get()
-        if not v or v.startswith(("Loading", "No ")):
-            return None
-        t = self.download_options.get()
-        if t == "Vanilla":
-            return self.versions_map.get(v, v.replace("release ", "").replace("snapshot ", "").strip())
-        if t == "Forge":
-            return v.split("-", 1)[0]
-        return v
-
-    def open_mods_window(self):
-        loader = self._loader_id()
-        if not loader:
-            showerror("Mods", "Vanilla cannot load mods.")
-            return
-        if getattr(self, "mods_win", None) is not None and self.mods_win.winfo_exists():
-            self.mods_win.lift()
-            self.mods_win.focus_force()
-            return
-        mc_ver = self._current_mc_version()
-        L = self
-        win = tk.Toplevel(self.window)
-        self.mods_win = win
-        win.title("Mod Downloader")
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = min(780, sw - 60), min(560, sh - 80)
-        win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
-        win.configure(bg=L.card)
-        win.minsize(680, 480)
-        try:
-            win.iconbitmap("icon.ico")
-        except Exception:
-            pass
-
-        head = tk.Frame(win, bg=L.card)
-        head.pack(fill="x", padx=14, pady=(10, 2))
-        tk.Label(head, text="MOD DOWNLOADER", font=L.f_title, bg=L.card, fg=L.fg).pack(side="left")
-        tk.Label(head, text=f"{loader}  ·  {mc_ver or '?'}  ·  {L.instance_var.get()}",
-                 font=L.f_small, bg=L.card, fg=L.accent).pack(side="right")
-
-        search_row = tk.Frame(win, bg=L.card)
-        search_row.pack(fill="x", padx=14, pady=(8, 4))
-        L.mods_search_var = StringVar()
-        search_entry = L._entry(search_row, textvariable=L.mods_search_var, font=L.f_small)
-        search_entry.pack(side="left", fill="x", expand=True, ipady=5)
-        search_entry.bind("<Return>", lambda e: L._mods_search(win))
-        search_b = L._button(search_row, "Search", lambda: L._mods_search(win),
-                             L.accent, L.accent_hover, L.f_small, w=80, h=30, radius=12)
-        search_b.pack(side="left", padx=(8, 0))
-
-        body = tk.Frame(win, bg=L.card)
-        body.pack(fill="both", expand=True, padx=14, pady=(4, 8))
-
-                       
-        left = tk.Frame(body, bg=L.card)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 10))
-        tree_wrap = RoundedFrame(left, L.card, L.border, radius=16, surround=L.bg)
-        tree_wrap.pack(fill="both", expand=True)
-        L.mods_tree = ttk.Treeview(tree_wrap, columns=("name", "author", "dl"), show="headings")
-        L.mods_tree.heading("name", text="Mod")
-        L.mods_tree.heading("author", text="Author")
-        L.mods_tree.heading("dl", text="Downloads")
-        L.mods_tree.column("name", width=250)
-        L.mods_tree.column("author", width=110, anchor="center")
-        L.mods_tree.column("dl", width=90, anchor="center")
-        t_scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=L.mods_tree.yview)
-        L.mods_tree.configure(yscrollcommand=t_scroll.set)
-        t_scroll.pack(side="right", fill="y")
-        L.mods_tree.pack(side="left", fill="both", expand=True)
-        L.mods_tree.bind("<Double-1>", lambda e: L._mods_install(win))
-
-        install_row = tk.Frame(left, bg=L.card)
-        install_row.pack(fill="x", pady=(8, 0))
-        inst_b = L._button(install_row, "INSTALL SELECTED", lambda: L._mods_install(win),
-                           L.green, L.green_hover, L.f_btn, w=170, h=32, radius=12)
-        inst_b.pack(side="left")
-        L.mods_status = tk.Label(install_row, text="", bg=L.card, fg=L.muted, font=L.f_small)
-        L.mods_status.pack(side="left", padx=(10, 0))
-
-                               
-        right = tk.Frame(body, bg=L.card, width=240)
-        right.pack(side="right", fill="y")
-        right.pack_propagate(False)
-        tk.Label(right, text="INSTALLED MODS", font=L.f_tiny, bg=L.card, fg=L.muted).pack(anchor="w", pady=(0, 4))
-        list_wrap = RoundedFrame(right, L.card, L.border, radius=16, surround=L.bg)
-        list_wrap.pack(fill="both", expand=True)
-        L.mods_installed_list = tk.Listbox(
-            list_wrap, bg=L.input_bg, fg="white", relief="flat",
-            highlightthickness=0, selectbackground=L.accent, selectforeground="white",
-            font=("Segoe UI", 9), activestyle="none"
-        )
-        lb_scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=L.mods_installed_list.yview)
-        L.mods_installed_list.configure(yscrollcommand=lb_scroll.set)
-        lb_scroll.pack(side="right", fill="y")
-        L.mods_installed_list.pack(side="left", fill="both", expand=True)
-
-        rm_b = L._button(right, "Remove Selected", lambda: L._mods_remove(win),
-                         L.red, L.red_hover, L.f_small, h=30, radius=12)
-        rm_b.pack(fill="x", pady=(8, 4))
-        of_b = L._button(right, "Open Mods Folder", L._open_instance_folder,
-                         L.gray_btn, L.gray_hover, L.f_small, h=30, radius=12)
-        of_b.pack(fill="x")
-
-        L._set_mods_status(win, "Searching Modrinth...")
-        L._mods_search(win)
-
-    def _set_mods_status(self, win, text):
-        try:
-            if win.winfo_exists():
-                self.mods_status.config(text=text)
-        except Exception:
-            pass
-
-    def _mods_search(self, win):
-        loader = self._loader_id()
-        mc_ver = self._current_mc_version()
-        if not loader or not mc_ver:
-            self._set_mods_status(win, "Select a mod-loadable version first.")
-            return
-        q = self.mods_search_var.get().strip()
-        self._set_mods_status(win, "Searching Modrinth...")
-
-        def work():
-            try:
-                facets = json.dumps([["categories:" + loader], ["versions:" + mc_ver]])
-                params = {"facets": facets, "limit": 40}
-                if q:
-                    params["query"] = q
-                else:
-                    params["index"] = "downloads"
-                r = SESSION.get("https://api.modrinth.com/v2/search", params=params,
-                                timeout=20, headers=self._MODRINTH_UA)
-                r.raise_for_status()
-                hits = r.json().get("hits", [])
-            except Exception as e:
-                self.window.after(0, lambda: self._set_mods_status(win, f"Search failed: {e}"))
-                return
-
-            def apply():
-                try:
-                    if not win.winfo_exists():
-                        return
-                    self._mods_hits = hits
-                    tree = self.mods_tree
-                    tree.delete(*tree.get_children())
-                    for h in hits:
-                        dl = h.get("downloads", 0)
-                        dl_s = f"{dl / 1000:.1f}k" if dl >= 1000 else str(dl)
-                        tree.insert("", "end", iid=h.get("project_id"),
-                                    values=(h.get("title"), h.get("author"), dl_s))
-                    self._set_mods_status(win, f"{len(hits)} mods found" if hits else "No mods found")
-                except Exception:
-                    pass
-            self.window.after(0, apply)
-
-        Thread(target=work, daemon=True).start()
-
-    def _mods_install(self, win):
-        sel = self.mods_tree.selection()
-        if not sel:
-            self._set_mods_status(win, "Select a mod first.")
-            return
-        pid = sel[0]
-        loader = self._loader_id()
-        mc_ver = self._current_mc_version()
-        if not loader or not mc_ver:
-            self._set_mods_status(win, "Select a mod-loadable version first.")
-            return
-        title = self.mods_tree.item(pid, "values")[0]
-        target_mods = os.path.join(self._target_dir(), "mods")
-        self._set_mods_status(win, f"Fetching {title}...")
-
-        def work():
-            try:
-                r = SESSION.get(
-                    f"https://api.modrinth.com/v2/project/{pid}/version",
-                    params={"game_versions": json.dumps([mc_ver]), "loaders": json.dumps([loader])},
-                    timeout=20, headers=self._MODRINTH_UA
-                )
-                r.raise_for_status()
-                versions = r.json()
-                if not versions:
-                    raise Exception(f"No {loader} build for {mc_ver}")
-                v = versions[0]
-                files = v.get("files") or []
-                if not files:
-                    raise Exception("No downloadable file found")
-                f = next((x for x in files if x.get("primary")), files[0])
-                url, fname = f["url"], f["filename"]
-                os.makedirs(target_mods, exist_ok=True)
-                path = os.path.join(target_mods, fname)
-                self._console_write(f"[mods] Downloading {fname}", "info")
-                with SESSION.get(url, stream=True, timeout=120, headers=self._MODRINTH_UA) as d:
-                    d.raise_for_status()
-                    total = int(d.headers.get("content-length") or 0)
-                    with open(path, "wb") as fh:
-                        for chunk in d.iter_content(65536):
-                            fh.write(chunk)
-                            if total:
-                                pct = int(100 * fh.tell() / total)
-
-                                def upd(p=pct, n=fname):
-                                    if win.winfo_exists():
-                                        self._set_mods_status(win, f"Downloading {n} — {p}%")
-                                self.window.after(0, upd)
-                self._console_write(f"[mods] Installed {fname} into '{os.path.basename(os.path.dirname(target_mods))}'", "info")
-
-                def done():
-                    if win.winfo_exists():
-                        self._set_mods_status(win, f"Installed {fname}")
-                        self._mods_refresh_installed(win)
-                self.window.after(0, done)
-            except Exception as e:
-                try:
-                    os.remove(path)
-                except Exception:
-                    pass
-                self.window.after(0, lambda: self._set_mods_status(win, f"Install failed: {e}"))
-
-        Thread(target=work, daemon=True).start()
-
-    def _mods_refresh_installed(self, win):
-        mods_dir = os.path.join(self._target_dir(), "mods")
-        try:
-            files = sorted(f for f in os.listdir(mods_dir) if f.lower().endswith(".jar"))
-        except Exception:
-            files = []
-        try:
-            lb = self.mods_installed_list
-            lb.delete(0, "end")
-            for f in files:
-                lb.insert("end", f)
-        except Exception:
-            pass
-
-    def _mods_remove(self, win):
-        lb = self.mods_installed_list
-        sel = lb.curselection()
-        if not sel:
-            return
-        fname = lb.get(sel[0])
-        p = os.path.join(self._target_dir(), "mods", fname)
-        try:
-            os.remove(p)
-            self._console_write(f"[mods] Removed {fname}", "info")
-            self._mods_refresh_installed(win)
-        except Exception as e:
-            showerror("Error", str(e))
-
-                              
-    _AUTH_SHORT = {"mojang login": "mojang", "cracked login": "cracked", "ely_by login": "ely.by"}
-    _AVATAR_COLORS = ["#4f8cff", "#22c55e", "#f59e0b", "#a78bfa", "#ec4899", "#14b8a6", "#f97316"]
-
-    def _accounts(self):
-        data = load_settings()
-        return [a for a in (data.get("User-info") or []) if isinstance(a, dict) and a.get("username")]
-
-    def _accounts_mousewheel(self, event):
-        try:
-            w = self.window.winfo_containing(event.x_root, event.y_root)
-        except Exception:
-            return
-        if w is not None and str(w).startswith(str(self.accounts_canvas)):
-            self.accounts_canvas.yview_scroll(-1 * (event.delta // 120), "units")
-
-    def _refresh_accounts(self, highlight=None):
-        def apply():
-            self._rebuild_account_rows(highlight)
-        self.window.after(0, apply)
-
-    def _rebuild_account_rows(self, highlight=None):
-        for w in self.accounts_inner.winfo_children():
-            w.destroy()
-        accs = self._accounts()
-        if hasattr(self, "accounts_count_lbl"):
-            self.accounts_count_lbl.config(text=f"ACCOUNTS · {len(accs)}")
-        if not accs:
-            tk.Label(
-                self.accounts_inner, text="No saved accounts yet",
-                bg=self.input_bg, fg=self.muted, font=self.f_small
-            ).pack(anchor="w", padx=8, pady=8)
-            return
-        for i, a in enumerate(accs):
-            self._account_row(a, highlight, i)
-
-    def _account_row(self, a, highlight=None, index=0):
-        uname = a.get("username") or ""
-        auth = self._AUTH_SHORT.get(a.get("AUTH_TYPE") or "", a.get("AUTH_TYPE") or "")
-        if highlight == uname:
-            row_bg = "#2b3a55"
-        elif index % 2 == 0:
-            row_bg = self.input_bg
-        else:
-            row_bg = "#2a303b"
-        row = tk.Frame(self.accounts_inner, bg=row_bg)
-        row.pack(fill="x", padx=3, pady=1)
-        av_size = max(14, self._x(20))
-        av = tk.Canvas(row, width=av_size, height=av_size, bg=row_bg, highlightthickness=0, bd=0)
-        av_color = self._AVATAR_COLORS[sum(map(ord, uname)) % len(self._AVATAR_COLORS)]
-        av.create_oval(1, 1, av_size - 2, av_size - 2, fill=av_color, outline="")
-        av.create_text(
-            av_size // 2, av_size // 2, text=uname[:1].upper(),
-            fill="white", font=("Segoe UI", max(6, self._fs(8)), "bold")
-        )
-        av.pack(side="left", padx=(3, 6), pady=2)
-        display = uname if len(uname) <= 12 else uname[:11] + "…"
-        name_lbl = tk.Label(
-            row, text=display, bg=row_bg, fg="white",
-            font=self.f_small, cursor="hand2"
-        )
-        name_lbl.pack(side="left")
-        type_lbl = tk.Label(
-            row, text=auth, bg=row_bg, fg=self.muted, font=self.f_tiny
-        )
-        type_lbl.pack(side="left", padx=(4, 0))
-
-        def login_action(event=None, u=uname):
-            self._account_login(u)
-
-        name_lbl.bind("<Button-1>", login_action)
-        name_lbl.bind("<Enter>", lambda e: name_lbl.config(fg=self.accent_hover))
-        name_lbl.bind("<Leave>", lambda e: name_lbl.config(fg="white"))
-
-        row_widgets = [row, av, name_lbl, type_lbl]
-
-        def row_hover(e, on):
-            c = self.row_hover if on else row_bg
-            for wdg in row_widgets:
-                try:
-                    wdg.config(bg=c)
-                except Exception:
-                    pass
-
-        for wdg in row_widgets:
-            wdg.bind("<Enter>", lambda e: row_hover(e, True))
-            wdg.bind("<Leave>", lambda e: row_hover(e, False))
-
-        for text, variant, cmd in (
-            ("Del", "danger", lambda u=uname: self._account_delete(u)),
-            ("Edit", "primary", lambda u=uname: self._account_edit(u)),
-            ("Login", "success", login_action),
-        ):
-            b = ModernButton(row, text, cmd, variant, w=self._x(46), h=self._x(20), font_size=9)
-            b.pack(side="right", padx=(2, 0))
-
-    def _account_login(self, username):
-        acc = next((a for a in self._accounts() if a.get("username") == username), None)
-        if not acc:
-            return
-        self.entry0.delete(0, "end")
-        self.entry0.insert(0, username)
-        t = acc.get("AUTH_TYPE")
-        if t in ("mojang login", "cracked login", "ely_by login"):
-            self.acc_options.set(t)
-        self.status_lbl.config(text=f"Selected account: {username}")
-
-    def _account_edit(self, username):
-        acc = next((a for a in self._accounts() if a.get("username") == username), None)
-        if not acc:
-            return
-        dlg = tk.Toplevel(self.window)
-        dlg.title("Edit Account")
-        dw, dh = self._x(300), self._y(200)
-        dlg.geometry(
-            f"{dw}x{dh}+{self.window.winfo_rootx() + self._x(220)}+{self.window.winfo_rooty() + self._y(140)}"
-        )
-        dlg.configure(bg=self.bg)
-        dlg.transient(self.window)
-        dlg.grab_set()
-        dlg.resizable(False, False)
-        try:
-            dlg.iconbitmap("icon.ico")
-        except Exception:
-            pass
-        tk.Label(dlg, text="Edit Account", font=self.f_title, bg=self.bg, fg=self.fg).pack(pady=(10, 2))
-        tk.Frame(dlg, bg=self.accent, height=3, bd=0, width=self._x(46)).pack(anchor="w", padx=14, pady=(2, 8))
-        tk.Label(dlg, text="USERNAME", font=self.f_tiny, bg=self.bg, fg=self.muted).pack(anchor="w", padx=14)
-        name_var = StringVar(value=username)
-        name_entry = self._entry(dlg, textvariable=name_var, font=self.f_entry)
-        name_entry.pack(fill="x", padx=14, pady=(2, 8), ipady=4)
-        tk.Label(dlg, text="ACCOUNT TYPE", font=self.f_tiny, bg=self.bg, fg=self.muted).pack(anchor="w", padx=14)
-        type_var = StringVar(value=acc.get("AUTH_TYPE") or "cracked login")
-        type_cb = ttk.Combobox(
-            dlg, textvariable=type_var,
-            values=("mojang login", "cracked login", "ely_by login"), state="readonly"
-        )
-        type_cb.pack(fill="x", padx=14, pady=(2, 12))
-
-        def do_save():
-            new_name = name_var.get().strip()
-            if not new_name:
-                showerror("Error", "Username cannot be empty")
-                return
-            self._update_account(username, new_name, type_var.get())
-            if self.entry0.get() == username:
-                self.entry0.delete(0, "end")
-                self.entry0.insert(0, new_name)
-            dlg.destroy()
-            self.status_lbl.config(text=f"Account updated: {new_name}")
-
-        btns = tk.Frame(dlg, bg=self.bg)
-        btns.pack(pady=6, fill="x", padx=14)
-        save_b = self._button(btns, "Save", do_save, self.green, self.green_hover, self.f_small, h=30, radius=12)
-        save_b.pack(side="left", padx=(0, 4), fill="x", expand=True)
-        cancel_b = self._button(btns, "Cancel", dlg.destroy, self.gray_btn, self.gray_hover, self.f_small, h=30, radius=12)
-        cancel_b.pack(side="left", fill="x", expand=True)
-
-    def _account_delete(self, username):
-        data = load_settings()
-        accs = [a for a in (data.get("User-info") or []) if isinstance(a, dict) and a.get("username")]
-        data["User-info"] = [a for a in accs if a.get("username") != username]
-        save_settings(data)
-        self._refresh_accounts()
-        self.status_lbl.config(text=f"Account removed: {username}")
-
-    def _update_account(self, old_username, new_username, auth_type):
-        data = load_settings()
-        accs = [a for a in (data.get("User-info") or []) if isinstance(a, dict) and a.get("username")]
-        for a in accs:
-            if a.get("username") == old_username:
-                a["username"] = new_username
-                if auth_type:
-                    a["AUTH_TYPE"] = auth_type
-                break
-        data["User-info"] = accs
-        save_settings(data)
-        self._refresh_accounts(new_username)
-
-    def _upsert_account(self, username, auth_type, uid=None):
-        data = load_settings()
-        accs = [a for a in (data.get("User-info") or []) if isinstance(a, dict) and a.get("username")]
-        for a in accs:
-            if a.get("username") == username:
-                a["AUTH_TYPE"] = auth_type
-                if uid:
-                    a["UUID"] = uid
-                data["User-info"] = accs
-                save_settings(data)
-                self._refresh_accounts(username)
-                return
-        accs.append({"username": username, "AUTH_TYPE": auth_type, "UUID": uid})
-        data["User-info"] = accs
-        save_settings(data)
-        self._refresh_accounts(username)
-
-    def open_settings(self):
-        SettingsWindow(self.window, self)
-
-    def printProgressBar(self, iteration, total, prefix="", suffix="", decimals=1, length=40, fill="█", printEnd="\r"):
-        percent = ("{0:." + str(decimals) + "f}").format(100 * (iteration / float(total))) if total else "0"
-        filledLength = int(length * iteration // total) if total else 0
-        bar = fill * filledLength + "-" * (length - filledLength)
-        print(f"\r{prefix} |{bar}| {percent}% {suffix}", end=printEnd)
-        if iteration == total:
-            print()
-
-    def maximum(self, max_value, value):
-        max_value[0] = value
-
-    def get_custom_jvm_args(self):
-        data = load_settings()
-        raw = data.get("jvm-args")
-        if not raw:
-            return []
-                                                                           
-        return [
-            p.strip() for p in str(raw).split()
-            if p.strip() and not p.startswith("-Xmx") and not p.startswith("-Xms")
-        ]
-
-    def get_jvm(self):
-        self.data = load_settings()
-        allocated = self.data.get("allocated_ram") or default_ram
-        fps = self.data.get("Fps-Boost") and self.data["setting-info"][0].get("fps_boost_selected")
-        ram_gb = max(1, int(allocated // 1000) if allocated >= 1000 else 1)
-        if allocated < 1000:
-            ram_mb = max(512, int(allocated))
-            base = f"-Xmx{ram_mb}M -Xms128M"
-        else:
-            base = f"-Xmx{ram_gb}G -Xms128M"
-                                
-        if LOW_END or self.light:
-            result = f"{base} -XX:+UseG1GC -XX:MaxGCPauseMillis=50"
-        elif fps:
-            cpu = os.cpu_count() or 2
-            result = f"-XX:+UnlockExperimentalVMOptions {base} -XX:ParallelGCThreads={max(1, cpu)}"
-        else:
-            result = base
-        extra = self.get_custom_jvm_args()
-        if extra:
-            result = f"{result} {' '.join(extra)}"
-        return result
-
-    def _java_major(self):
-        if getattr(self, "_java_major_cache", "unset") != "unset":
-            return self._java_major_cache
-        major = None
-        try:
-            r = subprocess.run(["java", "-version"], capture_output=True, text=True, timeout=15)
-            m = re.search(r'version "(\d+)', (r.stderr or "") + (r.stdout or ""))
-            if m:
-                major = int(m.group(1))
-        except Exception:
-            pass
-        self._java_major_cache = major
-        return major
-
-    def _java_major_of(self, exe):
-        try:
-            r = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=15)
-            m = re.search(r'version "(\d+)', (r.stderr or "") + (r.stdout or ""))
-            return int(m.group(1)) if m else None
-        except Exception:
-            return None
-
-    def _fix_java_for_version(self, cmd, version_id, game_dir):
-\
-                                                              
-        req_major = None
-        component = None
-        try:
-            data = minecraft_launcher_lib.runtime.get_client_json(version_id, game_dir)
-            jv = data.get("javaVersion") or {}
-            req_major = jv.get("majorVersion")
-            component = jv.get("component")
-        except Exception:
-            pass
-        sys_major = self._java_major()
-        if req_major and (sys_major is None or sys_major < req_major):
-            exe = None
-            try:
-                exe = minecraft_launcher_lib.runtime.get_executable_path(component, game_dir)
-            except Exception:
-                pass
-            if not exe or not os.path.isfile(exe):
-                try:
-                    self._console_write(f"[Spark-Launcher] Installing Java runtime {component} (Java {req_major}) — this may take a minute...", "info")
-                    cb = {"setStatus": lambda s: self._console_write(f"[Spark-Launcher] {s}", "info")}
-                    minecraft_launcher_lib.runtime.install_jvm_runtime(component, game_dir, callback=cb)
-                    exe = minecraft_launcher_lib.runtime.get_executable_path(component, game_dir)
-                except Exception as e:
-                    self._console_write(f"[Spark-Launcher] Runtime install failed: {e}", "warn")
-            if exe and os.path.isfile(exe):
-                cmd[0] = exe
-                self._console_write(f"[Spark-Launcher] Using Mojang runtime '{component}' (Java {req_major})", "info")
-        chosen_major = sys_major if cmd[0] == "java" else self._java_major_of(cmd[0])
-        if chosen_major is not None:
-            def supported(flag):
-                if flag.startswith("--sun-misc-unsafe-memory-access"):
-                    return chosen_major >= 23
-                if flag.startswith("--enable-native-access"):
-                    return chosen_major >= 21
-                return True
-            cmd[:] = [a for i, a in enumerate(cmd) if i == 0 or supported(a)]
-        return cmd
-
-    def run_mc(self):
-        login_method = self.acc_options.get()
-        runtime_ver = self.download_options.get()
-        self.data = load_settings()
-        self.mc_dir = self.path_var.get() or self.data.get("Minecraft-home")
-        game_dir = self._target_dir()
-        self._last_game_dir = game_dir
-        j1 = self.get_jvm()
-        allocated = self.data.get("allocated_ram") or default_ram
-        ram_gb = max(1, int(allocated // 1000) if allocated >= 1000 else 1)
-
-        try:
-                                                                    
-            if runtime_ver == "Vanilla":
-                mc_ver = self.versionsList.get()
-                detected = self.versions_map.get(
-                    mc_ver, mc_ver.replace("release ", "").replace("snapshot ", "").strip()
-                )
-            elif runtime_ver == "Forge":
-                mc_ver = self.versionsList.get()
-                parts = mc_ver.split("-", 1)
-                detected = f"{parts[0]}-forge-{parts[1]}" if len(parts) == 2 else mc_ver
-            elif runtime_ver == "NeoForge":
-                mc_ver = self.versionsList.get()
-                nf = mod_loader.Neoforge()
-                loaders = nf.get_loader_versions(mc_ver, True)
-                if not loaders:
-                    raise Exception(f"No NeoForge loader found for {mc_ver}")
-                detected = nf.get_installed_version(mc_ver, loaders[0])
-            elif runtime_ver == "Fabric":
-                lv = get_latest_loader_version()
-                mc_ver = self.versionsList.get()
-                detected = f"fabric-loader-{lv}-{mc_ver}"
-            elif runtime_ver == "Quilt":
-                lv = quilt.get_latest_loader_version()
-                mc_ver = self.versionsList.get()
-                detected = f"quilt-loader-{lv}-{mc_ver}"
-            else:
-                return
-
-            if login_method == "mojang login":
-                showerror("Mojang login", "Mojang login is no longer available (Mojang shut down its login servers). Use cracked login or ely_by login.")
-                return
-
-            if login_method == "cracked login":
-                usr = self.entry0.get()
-                saved_acc = next((a for a in self._accounts() if a.get("username") == usr), None)
-                options = {
-                    "username": usr,
-                    "uuid": (saved_acc or {}).get("UUID") or uuid.uuid4().hex,
-                    "token": "",
-                    "jvmArguments": j1.split(),
-                    "executablePath": "java"
-                }
-                self._upsert_account(options["username"], login_method, options["uuid"])
-            elif login_method == "ely_by login":
-                self.ely_authenticate()
-                self.data = load_settings()
-                j2 = [
-                    rf"-javaagent:{currn_dir}/authlib/authlib-injector-1.1.39.jar=ely.by",
-                    f"-Xmx{ram_gb}G" if allocated >= 1000 else f"-Xmx{int(allocated)}M",
-                    "-Xms128M"
-                ] + self.get_custom_jvm_args()
-                ely_usr = self.entry0.get()
-                ely_acc = next((a for a in self._accounts() if a.get("username") == ely_usr), {})
-                options = {
-                    "username": ely_usr,
-                    "uuid": ely_acc.get("UUID"),
-                    "token": self.data.get("accessToken") or "",
-                    "jvmArguments": j2,
-                    "executablePath": "java"
-                }
-                self._upsert_account(ely_usr, login_method, ely_acc.get("UUID"))
-            else:
-                return
-
-            def _show_console():
-                if not self.console_visible:
-                    self._toggle_console()
-            self.window.after(0, _show_console)
-            self.window.withdraw()
-            options["gameDirectory"] = game_dir
-            cmd = minecraft_launcher_lib.command.get_minecraft_command(detected, game_dir, options)
-            cmd = self._fix_java_for_version(cmd, detected, game_dir)
-            self._launch_time = time.time()
-            self._last_dl_pct = -1
-            self._save_last_selection()
-            self._console_write(f"[Spark-Launcher] Launching {runtime_ver}: {detected}  (instance: {self.instance_var.get()})", "info")
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            proc = subprocess.Popen(
-                cmd, cwd=game_dir,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, errors="replace", bufsize=1,
-                creationflags=creationflags
-            )
-            self._mc_proc = proc
-            for line in proc.stdout:
-                self._console_write(line.rstrip("\r\n"))
-            code = proc.wait()
-            self._mc_proc = None
-            self._console_write(f"[Spark-Launcher] Game exited with code {code}", "info")
-            self.window.after(0, lambda c=code, d=detected: self._after_game_exit(c, d))
-
-        except minecraft_launcher_lib.exceptions.VersionNotFound:
-            showerror("Version not installed", f"'{detected}' is not installed in this instance. Select it and press Download first.")
-        except Exception as e:
-            showerror("Error", str(e))
-        finally:
-            try:
-                self.window.deiconify()
-            except Exception:
-                pass
-
-    def ely_authenticate(self):
-        usr = self.entry0.get()
-        pwd = self.entry1.get()
-        client_token = str(uuid.uuid4())
-        acc_data = {"username": usr, "password": pwd, "clientToken": client_token, "requestUser": True}
-        r = requests.get(f"https://authserver.ely.by/api/users/profiles/minecraft/{usr}", timeout=15)
-        if r.status_code == 200:
-            r1 = requests.post("https://authserver.ely.by/auth/authenticate", data=acc_data, timeout=15)
-            if r1.status_code == 200:
-                accessToken = r1.json()["accessToken"]
-                uid = r1.json()["user"]["id"]
-                self.data = load_settings()
-                self.data["clientToken"] = client_token
-                self.data["accessToken"] = accessToken
-                save_settings(self.data)
-                self._upsert_account(usr, "ely_by login", uid)
-            else:
-                showerror("Error", f"Login failed. Code: {r1.status_code}")
-                raise Exception("ely auth failed")
-        elif r.status_code == 404:
-            showerror("User not found", "User does not exist")
-            raise Exception("user not found")
-
-    def _required_java(self, mc_ver):
-        try:
-            parts = [int(x) for x in re.findall(r"\d+", str(mc_ver))[:3]]
-            while len(parts) < 3:
-                parts.append(0)
-            if parts[0] > 1 or (parts[0] == 1 and parts[1] >= 21):
-                return 21
-            if parts[0] == 1 and parts[1] == 20 and parts[2] >= 5:
-                return 21
-            return 17
-        except Exception:
-            return 17
-
-    def _check_java(self, min_major):
-                                                                                
-        try:
-            r = subprocess.run(["java", "-version"], capture_output=True, text=True, timeout=15)
-            out = (r.stderr or "") + (r.stdout or "")
-            m = re.search(r'version "(\d+)', out)
-            if not m:
-                return True, None
-            major = int(m.group(1))
-            return major >= min_major, major
-        except FileNotFoundError:
-            return False, None
-        except Exception:
-            return True, None
-
-    def _java_preflight(self, mc_ver):
-        need = self._required_java(mc_ver)
-        ok, have = self._check_java(need)
-        if not ok:
-            if have is None:
-                raise Exception(f"Java was not found on this PC. This version needs Java {need}+ — install it (e.g. Adoptium Temurin {need}) and make sure 'java' is on PATH.")
-            raise Exception(f"This version needs Java {need}+, but Java {have} was found. Install Java {need} (e.g. Adoptium Temurin {need}) and make sure 'java' is on PATH.")
-
-    def download(self):
-        dl_opt = self.download_options.get()
-        self.mc_dir = self.path_var.get() or self.mc_dir
-        target = self._target_dir()
-        self._last_game_dir = target
-        try:
-            os.makedirs(os.path.join(target, "versions"), exist_ok=True)
-        except Exception as e:
-            showerror("Error", f"Cannot create the target folder:\n{target}\n\n{e}")
-            return
-        max_value = [0]
-        self._dl_value = 0
-        self._dl_max = 0
-
-        def _set_max(v):
-            self._dl_max = float(v or 0)
-            self.maximum(max_value, v)
-
-        def _set_prog(v):
-            self._dl_value = float(v or 0)
-
-        callback = {
-            "setStatus": lambda text: self._console_write(f"[download] {text}", "info"),
-            "setProgress": _set_prog,
-            "setMax": _set_max
-        }
-        try:
-            if dl_opt == "Vanilla":
-                selected = self.versionsList.get()
-                detected = self.versions_map.get(
-                    selected, str(selected).replace("release ", "").replace("snapshot ", "").strip()
-                )
-                self._console_write(f"[download] Installing {selected} into '{os.path.basename(target)}'", "info")
-                minecraft_launcher_lib.install.install_minecraft_version(detected, target, callback=callback)
-                mods_dir = os.path.join(target, "mods")
-                if os.path.isdir(mods_dir):
-                    shutil.rmtree(mods_dir, ignore_errors=True)
-                    self._console_write("[download] Removed mods folder (vanilla does not load mods)", "info")
-            elif dl_opt == "Forge":
-                selected = self.versionsList.get()
-                self._console_write(f"[download] Installing Forge {selected} into '{os.path.basename(target)}'", "info")
-                self._java_preflight(selected.split("-", 1)[0])
-                attempt = 0
-                while True:
-                    try:
-                        if supports_automatic_install(selected):
-                            install_forge_version(selected, target, callback=callback)
-                        else:
-                            run_forge_installer(selected)
-                        break
-                    except Exception as e:
-                        attempt += 1
-                        if attempt >= 3:
-                            if "ssl" in str(e).lower() or "connection" in str(e).lower():
-                                raise Exception(f"Forge servers unreachable after retries ({e}). Check your internet connection and try again.")
-                            raise
-                        self._console_write(f"[download] Forge install failed ({e}) — retrying ({attempt}/2)...", "warn")
-                        time.sleep(2)
-            elif dl_opt == "NeoForge":
-                selected = self.versionsList.get()
-                self._console_write(f"[download] Installing NeoForge for {selected} into '{os.path.basename(target)}'", "info")
-                nf = mod_loader.Neoforge()
-                loaders = nf.get_loader_versions(selected, True)
-                if not loaders:
-                    raise Exception(f"No NeoForge loader found for {selected}")
-                self._java_preflight(selected)
-                try:
-                    nf.install(selected, target, callback, "java", loaders[0])
-                except Exception as e:
-                    raise Exception(f"NeoForge installer failed ({e}).")
-            elif dl_opt == "Fabric":
-                selected = self.versionsList.get()
-                self._console_write(f"[download] Installing Fabric {selected} into '{os.path.basename(target)}'", "info")
-                install_fabric(selected, target, callback=callback)
-            elif dl_opt == "Quilt":
-                selected = self.versionsList.get()
-                self._console_write(f"[download] Installing Quilt for {selected} into '{os.path.basename(target)}'", "info")
-                self._java_preflight(selected)
-                try:
-                    quilt.install_quilt(selected, target, callback=callback, java="java")
-                except Exception as e:
-                    raise Exception(f"Quilt installer failed ({e}).")
-            self._console_write("[download] Done", "info")
-            self._refresh_instances()
-            self.window.after(0, self._load_vanilla_versions)
-            showinfo("Done", f"Download completed into '{os.path.basename(target)}'")
-        except Exception as e:
-            showerror("Error", str(e))
-
-    def handle_download(self):
-        dl_opt = self.download_options.get()
-        size_text = "Unknown"
-        version_label = ""
-        try:
-            if dl_opt == "Vanilla":
-                selected = self.versionsList.get()
-                version_label = selected
-                detected = self.versions_map.get(
-                    selected, str(selected).replace("release ", "").replace("snapshot ", "").strip()
-                )
-                self.status_lbl.config(text="Calculating size...")
-                self.window.update_idletasks()
-                size_bytes = get_vanilla_download_size(detected)
-                size_text = format_size(size_bytes)
-            elif dl_opt == "Forge":
-                version_label = self.versionsList.get()
-                size_text = "Approx (Forge)"
-            elif dl_opt == "NeoForge":
-                version_label = self.versionsList.get()
-                size_text = "Approx (NeoForge)"
-            elif dl_opt == "Fabric":
-                version_label = self.versionsList.get()
-                size_text = "Approx (Fabric)"
-            elif dl_opt == "Quilt":
-                version_label = self.versionsList.get()
-                size_text = "Approx (Quilt)"
-        except Exception:
-            size_text = "Unknown"
-
-        msg = f"Version: {version_label}\nType: {dl_opt}\nDownload size: {size_text}\n\nStart download?"
-        if askquestion("Download", msg) != "yes":
-            self.status_lbl.config(text="Ready")
-            return
-        self._dl_start()
-        self.status_lbl.config(text=f"Downloading... ({size_text})")
-        t = Thread(target=self.download, daemon=True)
-        t.start()
-        self._monitor_dl(t)
-
-    def _monitor_dl(self, t):
-        if t.is_alive():
-            self.window.after(300, lambda: self._monitor_dl(t))
-        else:
-            self._dl_finish()
-            self.status_lbl.config(text="Ready")
-
-    def handle_run(self):
-        self.status_dot.config(fg="#fbbf24")
-        self.status_lbl.config(text="Launching...")
-        t = Thread(target=self.run_mc, daemon=True)
-        t.start()
-        self._monitor_mc(t)
-
-    def _monitor_mc(self, t):
-        if t.is_alive():
-            self.window.after(300, lambda: self._monitor_mc(t))
-        else:
-            self.status_lbl.config(text="Ready")
-            try:
-                self.window.deiconify()
-            except Exception:
-                pass
-
-class SettingsWindow:
-    def __init__(self, parent, launcher):
-        self.launcher = launcher
-        L = launcher
-        self.data = load_settings()
-        self.win = tk.Toplevel(parent)
-        self.win.title("Settings")
-        sw = self.win.winfo_screenwidth()
-        sh = self.win.winfo_screenheight()
-        ww, wh = min(500, sw - 40), min(620, sh - 60)
-        self.win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
-        self.win.configure(bg=L.bg)
-        self.win.resizable(True, True)
-        try:
-            self.win.iconbitmap("icon.ico")
-        except Exception:
-            pass
-        self.win.transient(parent)
-        self.win.grab_set()
-
-        tk.Label(self.win, text="Settings", font=L.f_title, bg=L.bg, fg=L.fg).pack(pady=(14, 0), anchor="w", padx=18)
-        tk.Frame(self.win, bg=L.accent, height=3, bd=0, width=L._x(46)).pack(anchor="w", padx=18, pady=(4, 0))
-
-        def card(title):
-            outer = tk.Frame(self.win, bg=L.bg)
-            outer.pack(fill="x", padx=18, pady=(12, 0))
-            tk.Label(outer, text=title, font=L.f_tiny, bg=L.bg, fg=L.muted).pack(anchor="w", pady=(0, 4))
-            box = RoundedFrame(outer, L.card, L.border, radius=16, surround=L.bg)
-            box.pack(fill="x")
-            inner = tk.Frame(box, bg=L.card)
-            inner.pack(fill="both", expand=True, padx=12, pady=10)
-            return inner
-
-                        
-        c1 = card("GAME DIRECTORY")
-        self.path_var = StringVar(value=self.data.get("Minecraft-home", ""))
-        row1 = tk.Frame(c1, bg=L.card)
-        row1.pack(fill="x")
-        L._entry(row1, textvariable=self.path_var, font=("Segoe UI", 9)).pack(
-            side="left", fill="x", expand=True, ipady=5
-        )
-        browse_s = L._button(row1, "Browse", self.browse, L.accent, L.accent_hover, ("Segoe UI", 9), w=74, h=28)
-        browse_s.pack(side="left", padx=(8, 0))
-
-                     
-        c2 = card("PERFORMANCE")
-        self.fps_var = StringVar(value="selected" if self.data.get("Fps-Boost") else "deselected")
-        ttk.Checkbutton(
-            c2, text="FPS Boost", onvalue="selected", offvalue="deselected",
-            variable=self.fps_var
-        ).pack(anchor="w", pady=2)
-        self.light_var = StringVar(value="selected" if self.data.get("Light-Mode", LOW_END) else "deselected")
-        ttk.Checkbutton(
-            c2, text="Low resource mode (no background)",
-            onvalue="selected", offvalue="deselected", variable=self.light_var
-        ).pack(anchor="w", pady=2)
-        tk.Label(c2, text="RAM ALLOCATION", font=L.f_tiny, bg=L.card, fg=L.muted).pack(anchor="w", pady=(8, 0))
-        try:
-            total_ram = float(str(self.data["PC-info"][0]["Total-Ram"]).replace("GB", "").strip()) * 1000
-        except Exception:
-            total_ram = float(TOTAL_RAM_MB)
-        self.ram_var = DoubleVar(value=self.data.get("allocated_ram") or default_ram)
-        self.slider = ttk.Scale(
-            c2, from_=512, to=max(1024, total_ram), variable=self.ram_var,
-            command=self.on_ram
-        )
-        self.slider.pack(fill="x", pady=4)
-        self.ram_lbl = tk.Label(
-            c2, text=f"{int(self.ram_var.get())} MB  /  Total: {int(total_ram)} MB",
-            bg=L.card, fg=L.muted, font=L.f_small
-        )
-        self.ram_lbl.pack()
-
-                       
-        c3 = card("JVM ARGUMENTS")
-        tk.Label(
-            c3, text="Extra flags passed to Java, space separated (e.g. -XX:+UseG1GC)",
-            font=L.f_tiny, bg=L.card, fg=L.muted
-        ).pack(anchor="w")
-        self.jvm_var = StringVar(value=self.data.get("jvm-args") or "")
-        L._entry(c3, textvariable=self.jvm_var, font=("Segoe UI", 9)).pack(fill="x", pady=(4, 0), ipady=5)
-
-        save_s = L._button(self.win, "SAVE", self.save, L.green, L.green_hover, ("Segoe UI", 11, "bold"), h=36, radius=12)
-        save_s.pack(fill="x", padx=18, pady=16)
-
-    def browse(self):
-        path = filedialog.askdirectory(title="Select Minecraft Folder", initialdir=self.path_var.get())
-        if path:
-            self.path_var.set(path)
-
-    def on_ram(self, v=None):
-        self.ram_lbl.config(text=f"{int(float(self.ram_var.get()))} MB")
-
-    def save(self):
-        path = self.path_var.get().strip()
-        if path:
-            self.data["Minecraft-home"] = path
-            self.launcher.path_var.set(path)
-            self.launcher.mc_dir = path
-        fps = self.fps_var.get() == "selected"
-        self.data["Fps-Boost"] = fps
-        self.data["setting-info"][0]["fps_boost_selected"] = fps
-        light = self.light_var.get() == "selected"
-        self.data["Light-Mode"] = light
-        self.launcher.light = light
-        ram = float(self.ram_var.get())
-        self.data["allocated_ram"] = ram
-        self.data["setting-info"][0]["allocated_ram_selected"] = ram
-        jvm = " ".join(self.jvm_var.get().split())
-        self.data["jvm-args"] = jvm if jvm else None
-        save_settings(self.data)
-        showinfo("Saved", "Settings saved. Restart for full effect.")
-        self.win.destroy()
 
 if __name__ == "__main__":
-                                              
-    try:
-        if os.name == "nt":
-            import ctypes
-            hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-            if hwnd:
-                ctypes.windll.user32.ShowWindow(hwnd, 0)
-    except Exception:
-        pass
-    try:
-        Pycraft()
-    except KeyboardInterrupt:
-        pass
+    raise SystemExit(run())
